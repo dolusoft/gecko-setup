@@ -424,7 +424,7 @@ services:
     # 512M: the listener asks for a 36 MB SO_RCVBUF (UdpReceiveBufferSizeBytes),
     # which the kernel doubles to ~73 MB once net.core.rmem_max allows it, and
     # that memory is charged to this limit. The process itself grows with
-    # traffic: ~200 MB at ~1 150 pkt/s per listener on the DKMP demo, where 256M
+    # traffic: ~200 MB at ~1 150 pkt/s per listener on a demo install, where 256M
     # was hit within minutes. See dolusoft/gecko-setup#7.
     deploy:
       resources:
@@ -457,7 +457,7 @@ services:
     # 512M: the listener asks for a 36 MB SO_RCVBUF (UdpReceiveBufferSizeBytes),
     # which the kernel doubles to ~73 MB once net.core.rmem_max allows it, and
     # that memory is charged to this limit. The process itself grows with
-    # traffic: ~200 MB at ~1 150 pkt/s per listener on the DKMP demo, where 256M
+    # traffic: ~200 MB at ~1 150 pkt/s per listener on a demo install, where 256M
     # was hit within minutes. See dolusoft/gecko-setup#7.
     deploy:
       resources:
