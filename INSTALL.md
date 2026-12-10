@@ -221,6 +221,8 @@ Infrastructure and application services run as two separate compose stacks shari
 │  │  listener ── preprocessor ── sinker                  │  │    │
 │  │  │                                                   │  │    │
 │  │  signexporter    filetransfer    docs                │  │    │
+│  │  │                                                   │  │    │
+│  │  agenthub                                            │  │    │
 │  └─────────────────────────────────────────────────────────┘    │
 │                                                                 │
 └─────────────────────────────────────────────────────────────────┘
@@ -271,6 +273,7 @@ Infrastructure and application services run as two separate compose stacks shari
 | sinker | ClickHouse Writer | internal | 2.0 CPU, 4G |
 | signexporter | Signature Export | internal | 1.0 CPU, 200M |
 | filetransfer | File Transfer | internal | 1.5 CPU, 800M |
+| agenthub | Gecko agent data and management | 4427, 4419, 4420 | 1.0 CPU, 1G |
 
 ---
 
@@ -530,6 +533,11 @@ ufw allow 514/udp      # Syslog receiver
 ufw allow 515/udp      # Syslog receiver (alt)
 ufw allow 5101/tcp     # API Gateway (HTTPS): export download links in emails/panel
 
+# Only when Gecko agents are used
+ufw allow 4427/tcp     # AgentHub: agent data
+ufw allow 4419/tcp     # AgentHub: agent control and certificate renewal
+ufw allow 4420/tcp     # AgentHub: agent enrollment
+
 # Optional (admin/debug)
 ufw allow 8124/tcp     # ClickHouse HTTP
 ```
@@ -579,6 +587,50 @@ docker exec -it hotspot-openldap sh -c 'ldappasswd -x -H ldap://localhost -D cn=
 # when done:
 docker exec hotspot-openldap sh -c 'ldapdelete -x -H ldap://localhost -D cn=admin,dc=gecko,dc=local -w "$LDAP_ADMIN_PASSWORD" uid=ldap-test,ou=captive,ou=hotspot-users,dc=gecko,dc=local'
 ```
+
+---
+
+## AgentHub
+
+`agenthub` receives logs and metrics from Gecko agents and manages them: enrollment, certificate renewal, the control stream and commands. Its REST API is reached through the gateway under `/api/v0/agenthub/`.
+
+| Port | Used for | TLS |
+|------|----------|-----|
+| 4427 | Agent data (OTLP over gRPC) | TLS 1.3, client certificate required |
+| 4419 | Agent control stream and certificate renewal | TLS 1.3, client certificate required |
+| 4420 | Agent enrollment | TLS 1.3, server certificate only |
+
+AgentHub needs two certificates from the certificate store and three Kafka topics. Until the certificates are set the container exits at start and Docker restarts it; this is expected on a new installation. The other services are not affected.
+
+**1. Create the Kafka topics.** AgentHub does not create them.
+
+```bash
+docker exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 --create --if-not-exists --topic agent-logs --config max.message.bytes=8000000
+docker exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 --create --if-not-exists --topic agent-metrics --config max.message.bytes=8000000
+docker exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:9092 --create --if-not-exists --topic agent-status
+```
+
+**2. Import the two certificates** into the certificate store (CoreApi, `POST /certificates/import-certificate`), each as a `.pfx`/`.p12` file that includes its private key:
+
+- the **server certificate** the agents will see. Its names must match the address the agents connect to;
+- the **agent CA**, a CA certificate. AgentHub signs agent certificates with it and trusts only certificates it issued. Use the same CA on every AgentHub instance, and keep it when reinstalling: agents enrolled under another CA must enroll again.
+
+Note the id of each certificate.
+
+**3. Set the two ids** in AgentHub's stored configuration (component `agenthub`, CoreApi `PUT /config/agenthub/{section}`; the call replaces the whole section):
+
+- section `Receiver`: `{"Port": 4427, "CertificateId": "<server certificate id>"}`
+- section `AgentCa`: `{"CertificateId": "<agent CA id>"}`
+
+The sections exist after AgentHub's first start attempt. Then restart the service:
+
+```bash
+docker compose --env-file .env -f docker-gecko-compose.yml restart agenthub
+```
+
+**4. Check.** `docker logs agenthub` shows `Deny-list loaded` and no start error, and `docker exec agenthub wget -qO- http://localhost:8080/healthz` answers with `"status":"Healthy"`.
+
+Settings and certificates are read at start only, so every change needs a restart of `agenthub`.
 
 ---
 

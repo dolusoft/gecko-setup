@@ -764,6 +764,40 @@ services:
           cpus: '0.1'
           memory: '40M'
 
+  agenthub:
+    container_name: agenthub
+    hostname: agenthub
+    image: dolusoftcomp/agenthub:rc
+    # Receives data from Gecko agents and manages them (enrollment, control
+    # stream, commands). It reads its server certificate and the agent CA from
+    # coreapi's certificate store; until both ids are set in its configuration
+    # the container exits at start and is restarted. See INSTALL.md, "AgentHub".
+    depends_on:
+      coreapi:
+        condition: service_healthy
+      identityapi:
+        condition: service_healthy
+    environment:
+      - CORE_API=http://coreapi:8080
+      - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - SERVICE_PASSWORD=${SERVICE_PASSWORD}
+    ports:
+      - "4427:4427"   # agent data (gRPC, mutual TLS)
+      - "4419:4419"   # agent control and certificate renewal (gRPC, mutual TLS)
+      - "4420:4420"   # agent enrollment (gRPC, server TLS)
+    restart: always
+    networks:
+      - internal_network
+    # Note: Also depends on kafka and mongodb from infrastructure services
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: '1G'
+        reservations:
+          cpus: '0.2'
+          memory: '100M'
+
 volumes:
   signexporter-data:
     driver: local
