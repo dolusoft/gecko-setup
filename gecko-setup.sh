@@ -608,7 +608,7 @@ check_prerequisites() {
 
     # Check port conflicts
     log_info "Checking for port conflicts..."
-    ports_to_check="443 514 5101 8124 9002"
+    ports_to_check="443 514 4419 4420 4427 5101 8124 9002"
     port_conflicts=0
 
     for port in $ports_to_check; do
