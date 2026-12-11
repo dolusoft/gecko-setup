@@ -692,6 +692,35 @@ the `internal-s3-adapter` storage adapter and set its secret key to the value of
 `SERVICE_PASSWORD` in `.env`. The `MINIO_ROOT_PASSWORD` line in `.env`, if there is
 one, is no longer read and can be removed.
 
+### Upgrading an Install That Published Gateway Port 5101
+
+Older compose files published `gatewayapi` on host port `5101`, and export download links
+(emails, panel) pointed at `https://<host>:5101/...`. The gateway is now internal; links go
+to `https://<host>/api/v0/content/share/<token>` through the frontend on 443. The backend
+images that build links without the port clear the stored `ExportDownloadPort: 5101` by
+themselves at CoreApi start (a different port set on purpose is kept). Do the steps in order:
+
+```bash
+cd /opt/gecko
+
+# 1. Backend images that build links without the port (the current rc)
+docker compose -f docker-gecko-compose.yml pull
+docker compose -f docker-gecko-compose.yml up -d coreapi
+
+# 2. Wait until coreapi is healthy, then restart fileexporter: it reads its config only at startup
+docker compose -f docker-gecko-compose.yml ps coreapi
+docker compose -f docker-gecko-compose.yml restart fileexporter
+
+# 3. Recreate gatewayapi without the host port (and start the rest on the new images)
+docker compose -f docker-gecko-compose.yml up -d
+
+# 4. Close the port in the firewall
+ufw delete allow 5101/tcp
+```
+
+Links sent before the upgrade still carry `:5101` and stop working; they expire after
+`DownloadLinkExpirationHours` (24 hours by default) anyway.
+
 ---
 
 ## Error Handling
