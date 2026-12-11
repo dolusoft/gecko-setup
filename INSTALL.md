@@ -254,7 +254,7 @@ Infrastructure and application services run as two separate compose stacks shari
 |---------|---------|-------|-----------|
 | frontend | Web UI (Nginx/HTTPS) | 443, 24678 | 0.3 CPU, 150M |
 | docs | Documentation UI | 3015 | 0.3 CPU, 30M |
-| gatewayapi | YARP API Gateway | 5101 (export download links; the web UI uses 443) | 0.2 CPU, 80M |
+| gatewayapi | YARP API Gateway | internal | 0.2 CPU, 80M |
 | coreapi | Central Config | internal | 0.2 CPU, 80M |
 | identityapi | Authentication | internal | 0.2 CPU, 80M |
 | collectorapi | Data Collection | internal | 0.4 CPU, 400M |
@@ -528,7 +528,6 @@ To encrypt it afterwards: `ansible-vault encrypt /opt/gecko/.env`.
 ufw allow 443/tcp      # Web UI (HTTPS)
 ufw allow 514/udp      # Syslog receiver
 ufw allow 515/udp      # Syslog receiver (alt)
-ufw allow 5101/tcp     # API Gateway (HTTPS): export download links in emails/panel
 
 # Optional (admin/debug)
 ufw allow 8124/tcp     # ClickHouse HTTP
@@ -692,6 +691,35 @@ After restarting `minio`, `minio-init` and `coreapi` with the new compose files,
 the `internal-s3-adapter` storage adapter and set its secret key to the value of
 `SERVICE_PASSWORD` in `.env`. The `MINIO_ROOT_PASSWORD` line in `.env`, if there is
 one, is no longer read and can be removed.
+
+### Upgrading an Install That Published Gateway Port 5101
+
+Older compose files published `gatewayapi` on host port `5101`, and export download links
+(emails, panel) pointed at `https://<host>:5101/...`. The gateway is now internal; links go
+to `https://<host>/api/v0/content/share/<token>` through the frontend on 443. The backend
+images that build links without the port clear the stored `ExportDownloadPort: 5101` by
+themselves at CoreApi start (a different port set on purpose is kept). Do the steps in order:
+
+```bash
+cd /opt/gecko
+
+# 1. Backend images that build links without the port (the current rc)
+docker compose -f docker-gecko-compose.yml pull
+docker compose -f docker-gecko-compose.yml up -d coreapi
+
+# 2. Wait until coreapi is healthy, then restart fileexporter: it reads its config only at startup
+docker compose -f docker-gecko-compose.yml ps coreapi
+docker compose -f docker-gecko-compose.yml restart fileexporter
+
+# 3. Recreate gatewayapi without the host port (and start the rest on the new images)
+docker compose -f docker-gecko-compose.yml up -d
+
+# 4. Close the port in the firewall
+ufw delete allow 5101/tcp
+```
+
+Links sent before the upgrade still carry `:5101` and stop working; they expire after
+`DownloadLinkExpirationHours` (24 hours by default) anyway.
 
 ---
 
