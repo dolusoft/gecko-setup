@@ -157,7 +157,7 @@ services:
       resources:
         limits:
           cpus: '0.2'
-          memory: '160M'
+          memory: '256M'
         reservations:
           cpus: '0.1'
           memory: '40M'
