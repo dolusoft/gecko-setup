@@ -611,7 +611,7 @@ docker exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:90
 
 **2. Import the two certificates** into the certificate store (CoreApi, `POST /certificates/import-certificate`), each as a `.pfx`/`.p12` file that includes its private key:
 
-- the **server certificate** the agents will see. Its names must match the address the agents connect to;
+- the **server certificate** the agents will see. Its names must match the address the agents connect to. If an intermediate CA issued it, export the file with the intermediate CA certificates (the "include all certificates in the certification path" option of the Windows export wizard, or `openssl pkcs12 -export -certfile <intermediates.pem>`). They are stored in the same entry and AgentHub sends them to the agents, which trust only the CA file they were installed with, normally the root. A chain may hold at most 6 intermediate CAs; a longer one is refused at import;
 - the **agent CA**, a CA certificate. AgentHub signs agent certificates with it and trusts only certificates it issued. Use the same CA on every AgentHub instance, and keep it when reinstalling: agents enrolled under another CA must enroll again.
 
 Note the id of each certificate.
@@ -627,7 +627,9 @@ The sections exist after AgentHub's first start attempt. Then restart the servic
 docker compose --env-file .env -f docker-gecko-compose.yml restart agenthub
 ```
 
-**4. Check.** `docker logs agenthub` shows `Deny-list loaded` and no start error, and `docker exec agenthub wget -qO- http://localhost:8080/healthz` answers with `"status":"Healthy"`.
+**4. Check.** `docker logs agenthub` shows `Deny-list loaded` and no start error, and `docker exec agenthub wget -qO- http://localhost:8080/healthz` answers with `"status":"Healthy"`. The log line `The receiver presents the server certificate <subject> with <n> more certificate(s) from its entry` tells what the agents are sent: `0` means the certificate alone.
+
+A server certificate that was imported by a version that kept only the certificate itself has no intermediates in its entry. If an intermediate CA issued it, import the same `.pfx`/`.p12` again (it updates the entry with the same id) and restart `agenthub`.
 
 Settings and certificates are read at start only, so every change needs a restart of `agenthub`.
 
