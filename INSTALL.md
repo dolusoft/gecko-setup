@@ -599,7 +599,7 @@ docker exec hotspot-openldap sh -c 'ldapdelete -x -H ldap://localhost -D cn=admi
 | 4419 | Agent control stream and certificate renewal | TLS 1.3, client certificate required |
 | 4420 | Agent enrollment | TLS 1.3, server certificate only |
 
-AgentHub needs two certificates from the certificate store and three Kafka topics. Until the certificates are set the container exits at start and Docker restarts it; this is expected on a new installation. The other services are not affected.
+AgentHub needs two certificates from the certificate store (a third is optional, see below) and three Kafka topics. Until the certificates are set the container exits at start and Docker restarts it; this is expected on a new installation. The other services are not affected.
 
 **1. Create the Kafka topics.** AgentHub does not create them.
 
@@ -614,12 +614,17 @@ docker exec kafka-1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server kafka-1:90
 - the **server certificate** the agents will see. Its names must match the address the agents connect to. If an intermediate CA issued it, export the file with the intermediate CA certificates (the "include all certificates in the certification path" option of the Windows export wizard, or `openssl pkcs12 -export -certfile <intermediates.pem>`). They are stored in the same entry and AgentHub sends them to the agents, which trust only the CA file they were installed with, normally the root. A chain may hold at most 6 intermediate CAs; a longer one is refused at import;
 - the **agent CA**, a CA certificate. AgentHub signs agent certificates with it and trusts only certificates it issued. Use the same CA on every AgentHub instance, and keep it when reinstalling: agents enrolled under another CA must enroll again.
 
+The agents verify the server certificate with one CA file, which they are given at installation and which AgentHub hands out at `GET /api/v0/agenthub/agent-ca`. By default that file is the agent CA, so the agent CA must also have issued the server certificate (directly, or through the intermediate CAs stored with it). When another CA issued the server certificate, for example the organisation's own CA, import that CA too:
+
+- the **server CA** (optional), the CA certificate that issued the server certificate: the root, or an intermediate. Its private key is not needed, so a `.crt`/`.cer`/`.pem` file is enough. If it is the root and an intermediate CA issued the server certificate, the intermediates must be in the server certificate's entry, as described above.
+
 Note the id of each certificate.
 
 **3. Set the two ids** in AgentHub's stored configuration (component `agenthub`, CoreApi `PUT /config/agenthub/{section}`; the call replaces the whole section):
 
 - section `Receiver`: `{"Port": 4427, "CertificateId": "<server certificate id>"}`
 - section `AgentCa`: `{"CertificateId": "<agent CA id>"}`
+- section `ServerCa`, only when a server CA was imported: `{"CertificateId": "<server CA id>"}`. Left empty, the agent CA is used.
 
 The sections exist after AgentHub's first start attempt. Then restart the service:
 
@@ -627,7 +632,9 @@ The sections exist after AgentHub's first start attempt. Then restart the servic
 docker compose --env-file .env -f docker-gecko-compose.yml restart agenthub
 ```
 
-**4. Check.** `docker logs agenthub` shows `Deny-list loaded` and no start error, and `docker exec agenthub wget -qO- http://localhost:8080/healthz` answers with `"status":"Healthy"`. The log line `The receiver presents the server certificate <subject> with <n> more certificate(s) from its entry` tells what the agents are sent: `0` means the certificate alone.
+**4. Check.** `docker logs agenthub` shows `Deny-list loaded` and no start error, and `docker exec agenthub wget -qO- http://localhost:8080/healthz` answers with `"status":"Healthy"`. The log line `The receiver presents the server certificate <subject> with <n> more certificate(s) from its entry` tells what the agents are sent: `0` means the certificate alone. The line `Agents verify the server with the CA <subject> (<setting>)` names the CA that `GET /api/v0/agenthub/agent-ca` returns; install the agents with that file.
+
+AgentHub checks at start that the server certificate chains to that CA and does not start when it does not; the log names both certificates and the setting to change. An installation whose server certificate comes from another CA, with the right CA file given to the agents by hand, therefore stops at its first start on a version that has the `ServerCa` section: import the server CA and set `ServerCa`, as above. Agents that are already installed keep working, because the CA they trust does not change.
 
 A server certificate that was imported by a version that kept only the certificate itself has no intermediates in its entry. If an intermediate CA issued it, import the same `.pfx`/`.p12` again (it updates the entry with the same id) and restart `agenthub`.
 
