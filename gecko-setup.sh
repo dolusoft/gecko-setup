@@ -1014,27 +1014,65 @@ resolve_dockerhub_credentials() {
     esac
 }
 
+# Value of a variable in an existing .env, without the quotes around it
+stored_env_value() {
+    sed -n "s/^$1=//p" "$INSTALL_DIR/.env" | tail -n 1 | tr -d "\"'"
+}
+
+# "export DATA_ENCRYPTION_KEY=..." or spaces around "=" are not read above. Generating a new key then would
+# make the stored secrets unreadable, so stop.
+require_readable_data_key() {
+    if [ -z "$2" ] && grep -Eq "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=[[:space:]]*[\"']?[A-Za-z0-9+/]" "$INSTALL_DIR/.env"; then
+        log_error "$1 in $INSTALL_DIR/.env cannot be read; write it as $1=\"<key>\", without spaces or 'export'"
+        exit 1
+    fi
+}
+
+# A backend service stops on a malformed key. 32 bytes in Base64 are always 43 characters and one '='.
+require_valid_data_key() {
+    if ! printf '%s\n' "$2" | grep -Eq '^[A-Za-z0-9+/]{43}=$'; then
+        log_error "$1 must be 32 bytes in Base64"
+        exit 1
+    fi
+}
+
 # DATA_ENCRYPTION_KEY encrypts the secrets stored in the database; with another key they
-# cannot be read. An existing .env therefore keeps its key: this script rewrites the file.
+# cannot be read. An existing .env therefore keeps its keys: this script rewrites the file.
 resolve_data_encryption_key() {
     _env_file="$INSTALL_DIR/.env"
-    if [ -z "$DATA_ENCRYPTION_KEY" ] && [ -f "$_env_file" ]; then
+    _stored_key=""
+    DATA_ENCRYPTION_KEY_PREVIOUS=""
+    if [ -f "$_env_file" ]; then
         if head -n 1 "$_env_file" | grep -q '^\$ANSIBLE_VAULT'; then
             log_error "$_env_file is encrypted, so its DATA_ENCRYPTION_KEY cannot be kept"
-            log_error "Run 'ansible-vault decrypt $_env_file' first, or set DATA_ENCRYPTION_KEY"
+            log_error "Run 'ansible-vault decrypt $_env_file' first"
             exit 1
         fi
-        DATA_ENCRYPTION_KEY=$(sed -n 's/^DATA_ENCRYPTION_KEY=//p' "$_env_file" | tr -d '"')
+        _stored_key=$(stored_env_value DATA_ENCRYPTION_KEY)
+        DATA_ENCRYPTION_KEY_PREVIOUS=$(stored_env_value DATA_ENCRYPTION_KEY_PREVIOUS)
+        require_readable_data_key DATA_ENCRYPTION_KEY "$_stored_key"
+        require_readable_data_key DATA_ENCRYPTION_KEY_PREVIOUS "$DATA_ENCRYPTION_KEY_PREVIOUS"
     fi
 
+    if [ -n "$_stored_key" ] && [ -n "$DATA_ENCRYPTION_KEY" ] && [ "$DATA_ENCRYPTION_KEY" != "$_stored_key" ]; then
+        log_error "The given DATA_ENCRYPTION_KEY differs from the one in $_env_file, which the stored secrets need"
+        log_error "To keep the stored key, run again without DATA_ENCRYPTION_KEY"
+        log_error "To replace it, edit $_env_file: move the stored key to DATA_ENCRYPTION_KEY_PREVIOUS, set the new"
+        log_error "DATA_ENCRYPTION_KEY, then run 'docker compose -f docker-gecko-compose.yml up -d' (see INSTALL.md)"
+        exit 1
+    fi
+
+    if [ -z "$DATA_ENCRYPTION_KEY" ]; then
+        DATA_ENCRYPTION_KEY="$_stored_key"
+    fi
     if [ -z "$DATA_ENCRYPTION_KEY" ]; then
         DATA_ENCRYPTION_KEY=$(head -c 32 /dev/urandom | base64)
         log_info "Generated DATA_ENCRYPTION_KEY"
     fi
 
-    if [ "$(printf '%s' "$DATA_ENCRYPTION_KEY" | base64 -d | wc -c)" -ne 32 ]; then
-        log_error "DATA_ENCRYPTION_KEY must be 32 bytes in Base64"
-        exit 1
+    require_valid_data_key DATA_ENCRYPTION_KEY "$DATA_ENCRYPTION_KEY"
+    if [ -n "$DATA_ENCRYPTION_KEY_PREVIOUS" ]; then
+        require_valid_data_key DATA_ENCRYPTION_KEY_PREVIOUS "$DATA_ENCRYPTION_KEY_PREVIOUS"
     fi
 }
 
@@ -1152,7 +1190,8 @@ EOF
         printf '# Docker Hub credentials (private Gecko images; ManagerApi and Updater use them too)\nDOCKERHUB_USERNAME="%s"\nDOCKERHUB_TOKEN="%s"\n\n' "$DOCKERHUB_USERNAME" "$_hub_token" >> "$INSTALL_DIR/.env"
         printf '# Database and MinIO Authentication\nSERVICE_PASSWORD="%s"\n\n' "$_svc_pw" >> "$INSTALL_DIR/.env"
         printf '# Cryptography and Inter-service Authentication\nSHARED_PASSWORD="%s"\n\n' "$_shared_pw" >> "$INSTALL_DIR/.env"
-        printf '# Encrypts the secrets stored in the database: never change it, keep a copy apart from the database backup\nDATA_ENCRYPTION_KEY="%s"\n\n' "$DATA_ENCRYPTION_KEY" >> "$INSTALL_DIR/.env"
+        printf '# Encrypts the secrets stored in the database: keep a copy apart from the database backup; to replace it, see INSTALL.md\nDATA_ENCRYPTION_KEY="%s"\n' "$DATA_ENCRYPTION_KEY" >> "$INSTALL_DIR/.env"
+        printf '# The replaced key, only for reading older secrets\nDATA_ENCRYPTION_KEY_PREVIOUS="%s"\n\n' "$DATA_ENCRYPTION_KEY_PREVIOUS" >> "$INSTALL_DIR/.env"
         printf '# Address Kafka advertises on its EXTERNAL listener (this host)\nKAFKA_EXTERNAL_HOST=%s\n' "$KAFKA_EXTERNAL_HOST" >> "$INSTALL_DIR/.env"
         chmod 600 "$INSTALL_DIR/.env"
 

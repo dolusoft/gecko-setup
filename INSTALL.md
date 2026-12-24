@@ -179,8 +179,11 @@ options, which keeps them out of the process list and shell history.
 
 **DATA_ENCRYPTION_KEY** is not prompted: the script generates it, and keeps the one in an existing
 `.env` when it runs again. It encrypts the secrets stored in the database (SMTP, LDAP and storage
-adapter passwords, certificates). Never change it, and keep a copy apart from the database backup:
-without it those secrets cannot be read. `docker-gecko-compose.yml` refuses to run without it.
+adapter passwords, certificates). Keep a copy apart from the database backup: without it those
+secrets cannot be read. `docker-gecko-compose.yml` refuses to run without it; a service that runs without
+it all the same keeps encrypting with `SHARED_PASSWORD` and logs a warning. The script stops when a given
+`DATA_ENCRYPTION_KEY` differs from the one in `.env`: see
+[Replacing the Data Encryption Key](#replacing-the-data-encryption-key).
 
 **Registry Auth:** All images come from Docker Hub; there is no internal registry. The
 script contains no credentials: the Docker Hub token is given at install time
@@ -759,7 +762,10 @@ cd /opt/gecko
 ansible-vault decrypt .env   # only if .env is encrypted
 
 # 1. Add the key once. Do not run this again: a second key makes stored secrets unreadable.
-grep -q '^DATA_ENCRYPTION_KEY=' .env || printf '\nDATA_ENCRYPTION_KEY="%s"\n' "$(head -c 32 /dev/urandom | base64)" >> .env
+if ! grep -q '^DATA_ENCRYPTION_KEY=.*[A-Za-z0-9]' .env; then
+    sed -i '/^DATA_ENCRYPTION_KEY=/d' .env
+    printf '\nDATA_ENCRYPTION_KEY="%s"\n' "$(head -c 32 /dev/urandom | base64)" >> .env
+fi
 
 # 2. Copy the new docker-infra-compose.yml and docker-gecko-compose.yml here.
 #    With docker-infra-compose-mounted.yml only: mkdir -p /mnt/hdd/postgres-data
@@ -768,13 +774,20 @@ grep -q '^DATA_ENCRYPTION_KEY=' .env || printf '\nDATA_ENCRYPTION_KEY="%s"\n' "$
 docker compose -f docker-infra-compose.yml up -d postgresql
 docker compose -f docker-infra-compose.yml ps postgresql
 
-# 4. Recreate the backend services so they get the key
+# 4. Update the backend services together and give them the key
+docker compose -f docker-gecko-compose.yml pull
 docker compose -f docker-gecko-compose.yml up -d
 ```
 
-Then store a copy of the key apart from the database backup and encrypt `.env` again. Do step 4
-before updating from the panel: the updater recreates a container with the environment it already
-has, so it does not add the key.
+Then store a copy of the key apart from the database backup and encrypt `.env` again.
+
+The updater recreates a container with the environment it already has, so an update from the panel
+does not add the key. Without it the services still start: they encrypt with `SHARED_PASSWORD` and log a
+warning. Give the key to all services together, as step 4 does: a service without it cannot read what
+the others encrypt with it.
+
+After step 4 there is no simple way back: versions older than the key cannot read the secrets saved
+with it. Take a database backup before step 4.
 
 PostgreSQL takes its password from `SERVICE_PASSWORD` only on its first start. If you change
 `SERVICE_PASSWORD` later, change it in the database too:
@@ -782,6 +795,25 @@ PostgreSQL takes its password from `SERVICE_PASSWORD` only on its first start. I
 ```bash
 docker exec -it postgresql psql -U gecko -d gecko -c '\password gecko'
 ```
+
+### Replacing the Data Encryption Key
+
+```bash
+cd /opt/gecko
+ansible-vault decrypt .env   # only if .env is encrypted
+
+# 1. In .env, move the current key to DATA_ENCRYPTION_KEY_PREVIOUS and put a new one in
+#    DATA_ENCRYPTION_KEY. This prints a new key:
+head -c 32 /dev/urandom | base64
+
+# 2. Recreate all backend services together
+docker compose -f docker-gecko-compose.yml up -d
+```
+
+Then store a copy of the new key apart from the database backup and encrypt `.env` again. New secrets
+are encrypted with the new key; older ones stay readable through the previous key until they are saved
+again. There is no command that re-encrypts them all, so keep the previous key. Do not replace the key a
+second time while secrets of the previous one remain: only one previous key is read.
 
 ### Changing the PostgreSQL Image
 
