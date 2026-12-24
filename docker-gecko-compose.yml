@@ -120,6 +120,7 @@ services:
     environment:
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
     networks:
       - internal_network
@@ -140,6 +141,7 @@ services:
     environment:
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       # MinIO's root password (SERVICE_PASSWORD, infra compose); saved into the internal
       # S3 storage adapter on first install.
@@ -152,7 +154,7 @@ services:
       timeout: 10s
       start_period: 60s
       retries: 3
-    # Note: Depends on mongodb and kafka-1 from infrastructure services
+    # Note: Depends on mongodb, postgresql and kafka-1 from infrastructure services
     deploy:
       resources:
         limits:
@@ -172,6 +174,7 @@ services:
     environment:
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
 
     restart: always
@@ -202,6 +205,7 @@ services:
     environment:
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
     restart: always
     networks:
@@ -225,6 +229,7 @@ services:
     environment:
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
     restart: always
     networks:
@@ -248,6 +253,7 @@ services:
     environment:
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
     restart: always
     networks:
@@ -272,6 +278,7 @@ services:
     environment:
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
     restart: always
     networks:
@@ -295,6 +302,7 @@ services:
     environment:
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
     restart: always
     networks:
@@ -318,6 +326,7 @@ services:
     environment:
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
     restart: always
     healthcheck:
@@ -354,6 +363,7 @@ services:
       - DOCKERHUB_TOKEN=${DOCKERHUB_TOKEN:-}
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
     restart: always
     networks:
@@ -382,6 +392,7 @@ services:
       - DOCKERHUB_TOKEN=${DOCKERHUB_TOKEN:-}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - CORE_API=http://coreapi:8080
     restart: always
     networks:
@@ -408,6 +419,7 @@ services:
       - CORE_API=http://coreapi:8080
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
     restart: always
     networks:
       - internal_network
@@ -441,6 +453,7 @@ services:
       - CORE_API=http://coreapi:8080
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
     restart: always
     networks:
       - internal_network
@@ -474,6 +487,7 @@ services:
       - CORE_API=http://coreapi:8080
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
     restart: always
     networks:
       - internal_network
@@ -498,6 +512,7 @@ services:
       - CORE_API=http://coreapi:8080
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
     restart: always
     networks:
       - internal_network
@@ -526,6 +541,7 @@ services:
         condition: service_healthy
     environment:
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - CORE_API=http://coreapi:8080
     volumes:
@@ -567,6 +583,7 @@ services:
         condition: service_healthy
     environment:
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - CORE_API=http://coreapi:8080
     restart: always
@@ -595,6 +612,7 @@ services:
         condition: service_healthy
     environment:
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - CORE_API=http://coreapi:8080
       - IDENTITY_API=https://identityapi:8081
@@ -686,6 +704,7 @@ services:
     environment:
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - DOTNET_gcServer=0
       - DOTNET_GCConserveMemory=9
@@ -718,6 +737,7 @@ services:
         condition: service_healthy
     environment:
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - CORE_API=http://coreapi:8080
       # Workstation GC + aggressive memory return: much smaller working set on this tight host.
@@ -751,6 +771,7 @@ services:
       - ASPNETCORE_HTTP_PORTS=8080
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
     restart: always
     networks:
@@ -780,6 +801,7 @@ services:
     environment:
       - CORE_API=http://coreapi:8080
       - SHARED_PASSWORD=${SHARED_PASSWORD}
+      - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
     ports:
       - "4427:4427"   # agent data (gRPC, mutual TLS)

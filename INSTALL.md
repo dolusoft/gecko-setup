@@ -161,8 +161,9 @@ DOCKERHUB_USERNAME=dolusoftcomp   # --dockerhub-username, default dolusoftcomp
 DOCKERHUB_TOKEN=<prompted>        # --dockerhub-token
 
 # Security (prompted during install)
-SERVICE_PASSWORD=<prompted>    # Database and MinIO password (MongoDB, ClickHouse, Redis, MinIO)
+SERVICE_PASSWORD=<prompted>    # Database and MinIO password (MongoDB, PostgreSQL, ClickHouse, Redis, MinIO)
 SHARED_PASSWORD=<prompted>     # Cryptography and inter-service authentication
+DATA_ENCRYPTION_KEY=<generated> # Encrypts the secrets stored in the database (32 random bytes, Base64)
 
 # Kafka
 KAFKA_EXTERNAL_HOST=<detected> # This host's address; --kafka-external-host overrides
@@ -172,9 +173,14 @@ All of these can also be given as environment variables of the same name instead
 options, which keeps them out of the process list and shell history.
 
 **Password Prompts (in order):**
-1. **SERVICE_PASSWORD**: Used for database authentication (MongoDB, ClickHouse, Redis) and as MinIO's root password
+1. **SERVICE_PASSWORD**: Used for database authentication (MongoDB, PostgreSQL, ClickHouse, Redis) and as MinIO's root password
 2. **SHARED_PASSWORD**: Used for all cryptographic operations and inter-service authentication. Required: outside Development a backend service whose `SHARED_PASSWORD` is missing or empty stops at startup.
 3. **VAULT_PASSWORD** (prompted at end): Master password to encrypt/decrypt the .env file using ansible-vault
+
+**DATA_ENCRYPTION_KEY** is not prompted: the script generates it, and keeps the one in an existing
+`.env` when it runs again. It encrypts the secrets stored in the database (SMTP, LDAP and storage
+adapter passwords, certificates). Never change it, and keep a copy apart from the database backup:
+without it those secrets cannot be read. `docker-gecko-compose.yml` refuses to run without it.
 
 **Registry Auth:** All images come from Docker Hub; there is no internal registry. The
 script contains no credentials: the Docker Hub token is given at install time
@@ -200,7 +206,7 @@ Infrastructure and application services run as two separate compose stacks shari
 │  │  kafka-controller ─┬─ kafka-1                           │    │
 │  │                    └─ kafka-2                           │    │
 │  │                                                         │    │
-│  │  clickhouse    mongodb    redis    minio                │    │
+│  │  clickhouse  mongodb  postgresql  redis  minio          │    │
 │  │                                                         │    │
 │  │  otelcollector    chromadb                              │    │
 │  └─────────────────────────────────────────────────────────┘    │
@@ -243,6 +249,7 @@ Infrastructure and application services run as two separate compose stacks shari
 | kafka-2 | apache/kafka:3.9.1 | 29092, 29093 | 1.0 CPU, 1G |
 | clickhouse | clickhouse:25.1 | 8124, 9001 | 8.0 CPU, 8G |
 | mongodb | mongo:7.0.14 | 27018 | 0.6 CPU, 200M |
+| postgresql | postgres:17.12-alpine3.25 | internal | 2.0 CPU, 2G (HDD variants: 1.0 CPU, 1G), `max_connections=200` |
 | redis | redis/redis-stack-server:7.4.0-v5 | 6380 | 0.6 CPU, 500M |
 | minio | minio/minio:RELEASE.2025-04-22 | 9002, 9003 | 2.0 CPU, 2G |
 | otelcollector | otel/opentelemetry-collector-contrib:0.126.0 | 4317 | 0.3 CPU, 150M |
@@ -336,8 +343,9 @@ Infrastructure and application services run as two separate compose stacks shari
 ┌─────────────────────────────────────────────────────────────────┐
 │               PHASE 5: CONFIGURE ENVIRONMENT                    │
 ├─────────────────────────────────────────────────────────────────┤
-│  • Get SERVICE_PASSWORD (for MongoDB, ClickHouse, Redis)        │
+│  • Get SERVICE_PASSWORD (MongoDB, PostgreSQL, ClickHouse, Redis)│
 │  • Get SHARED_PASSWORD (for cryptography & auth)                │
+│  • Generate DATA_ENCRYPTION_KEY (kept if .env already has one)  │
 │  • Get Docker Hub token, detect KAFKA_EXTERNAL_HOST             │
 │  • Validate password strength (also for options/env variables)  │
 │  • Create .env (Docker Hub credentials, passwords, Kafka host)  │
@@ -654,6 +662,7 @@ Settings and certificates are read at start only, so every change needs a restar
 | kafka-1/2 | `kafka-topics.sh --list` | exit 0 |
 | redis | `redis-cli PING` | "PONG" |
 | mongodb | `mongosh --eval "db.adminCommand('ping')"` | ok:1 |
+| postgresql | `pg_isready -h 127.0.0.1 -U gecko -d gecko` | exit 0 |
 
 ---
 
@@ -738,6 +747,53 @@ docker compose -f docker-gecko-compose.yml pull
 # Restart with new images
 docker compose -f docker-gecko-compose.yml up -d
 ```
+
+### Upgrading an Install Made Before PostgreSQL
+
+The new compose files add the `postgresql` service and pass `DATA_ENCRYPTION_KEY` to the backend
+services. MongoDB is unchanged. An existing `.env` has no key, and every command on
+`docker-gecko-compose.yml` stops until it does.
+
+```bash
+cd /opt/gecko
+ansible-vault decrypt .env   # only if .env is encrypted
+
+# 1. Add the key once. Do not run this again: a second key makes stored secrets unreadable.
+grep -q '^DATA_ENCRYPTION_KEY=' .env || printf '\nDATA_ENCRYPTION_KEY="%s"\n' "$(head -c 32 /dev/urandom | base64)" >> .env
+
+# 2. Copy the new docker-infra-compose.yml and docker-gecko-compose.yml here.
+#    With docker-infra-compose-mounted.yml only: mkdir -p /mnt/hdd/postgres-data
+
+# 3. Start PostgreSQL and wait until it is healthy
+docker compose -f docker-infra-compose.yml up -d postgresql
+docker compose -f docker-infra-compose.yml ps postgresql
+
+# 4. Recreate the backend services so they get the key
+docker compose -f docker-gecko-compose.yml up -d
+```
+
+Then store a copy of the key apart from the database backup and encrypt `.env` again. Do step 4
+before updating from the panel: the updater recreates a container with the environment it already
+has, so it does not add the key.
+
+PostgreSQL takes its password from `SERVICE_PASSWORD` only on its first start. If you change
+`SERVICE_PASSWORD` later, change it in the database too:
+
+```bash
+docker exec -it postgresql psql -U gecko -d gecko -c '\password gecko'
+```
+
+### Changing the PostgreSQL Image
+
+The image is pinned because its ICU library defines the order of the case-insensitive indexes.
+After moving to an image with another ICU version, stop the backend services and run:
+
+```bash
+docker exec postgresql psql -U gecko -d gecko -c 'REINDEX DATABASE gecko'
+docker exec postgresql psql -U gecko -d gecko -c 'ALTER COLLATION public.case_insensitive REFRESH VERSION'
+```
+
+A new major version (18) also needs a dump and restore.
 
 ### Upgrading an Install Made Before MinIO Used SERVICE_PASSWORD
 
