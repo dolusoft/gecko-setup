@@ -1,6 +1,9 @@
 services:
   # Gecko application services
-  # Note: Start infrastructure services first with docker-infra-compose.yml
+  # Note: Start infrastructure services first with docker-infra-compose.yml and wait until postgresql is
+  # healthy. It is in another compose file, so depends_on cannot name it here.
+  # The backend images that need PostgreSQL are tagged rc-pg; their plain rc tag stays at the last MongoDB version.
+  # Images of other projects (frontend, authentication, docs, correlation-engine, alert-notifier) keep rc.
 
   frontend:
     container_name: frontend
@@ -112,7 +115,7 @@ services:
 
   gatewayapi:
     container_name: gatewayapi
-    image: dolusoftcomp/gatewayapi:rc
+    image: dolusoftcomp/gatewayapi:rc-pg
     restart: always
     depends_on:
       coreapi:
@@ -137,7 +140,7 @@ services:
   coreapi:
     container_name: coreapi
     hostname: coreapi
-    image: dolusoftcomp/coreapi:rc
+    image: dolusoftcomp/coreapi:rc-pg
     restart: always
     environment:
       - CORE_API=http://coreapi:8080
@@ -154,14 +157,15 @@ services:
       test: [ "CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/healthz" ]
       interval: 30s
       timeout: 10s
-      start_period: 60s
+      # The first start creates the tables (72-81 s measured at 0.2 CPU) and the other services wait for it.
+      start_period: 300s
       retries: 3
-    # Note: Depends on mongodb, postgresql and kafka-1 from infrastructure services
+    # Note: Depends on postgresql and kafka-1 from infrastructure services
     deploy:
       resources:
         limits:
           cpus: '0.2'
-          memory: '160M'
+          memory: '256M'
         reservations:
           cpus: '0.1'
           memory: '40M'
@@ -169,7 +173,7 @@ services:
   identityapi:
     container_name: identityapi
     hostname: identityapi
-    image: dolusoftcomp/identityapi:rc
+    image: dolusoftcomp/identityapi:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -185,7 +189,8 @@ services:
       test: [ "CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/healthz" ]
       interval: 30s
       timeout: 10s
-      start_period: 60s
+      # All services create their tables one after another; other containers do not start while this one is unhealthy.
+      start_period: 300s
       retries: 3
     networks:
       - internal_network
@@ -201,7 +206,7 @@ services:
   layoutapi:
     container_name: layoutapi
     hostname: layoutapi
-    image: dolusoftcomp/layoutapi:rc
+    image: dolusoftcomp/layoutapi:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -226,7 +231,7 @@ services:
   resolverapi:
     container_name: resolverapi
     hostname: resolverapi
-    image: dolusoftcomp/resolverapi:rc
+    image: dolusoftcomp/resolverapi:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -251,7 +256,7 @@ services:
   collectorapi:
     container_name: collectorapi
     hostname: collectorapi
-    image: dolusoftcomp/collectorapi:rc
+    image: dolusoftcomp/collectorapi:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -277,7 +282,7 @@ services:
   senderapi:
     container_name: senderapi
     hostname: senderapi
-    image: dolusoftcomp/senderapi:rc
+    image: dolusoftcomp/senderapi:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -302,7 +307,7 @@ services:
   reportapi:
     container_name: reportapi
     hostname: reportapi
-    image: dolusoftcomp/reportapi:rc
+    image: dolusoftcomp/reportapi:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -327,7 +332,7 @@ services:
   alertapi:
     container_name: alertapi
     hostname: alertapi
-    image: dolusoftcomp/alertapi:rc
+    image: dolusoftcomp/alertapi:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -342,7 +347,8 @@ services:
       test: [ "CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/healthz" ]
       interval: 30s
       timeout: 10s
-      start_period: 60s
+      # All services create their tables one after another; other containers do not start while this one is unhealthy.
+      start_period: 300s
       retries: 3
     networks:
       - internal_network
@@ -358,7 +364,7 @@ services:
   managerapi:
     container_name: managerapi
     hostname: managerapi
-    image: dolusoftcomp/managerapi:rc
+    image: dolusoftcomp/managerapi:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -390,7 +396,7 @@ services:
   updater:
     container_name: updater
     hostname: updater
-    image: dolusoftcomp/updater:rc
+    image: dolusoftcomp/updater:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -420,7 +426,7 @@ services:
   listener-1:
     container_name: listener-1
     hostname: listener-1
-    image: dolusoftcomp/listener:rc
+    image: dolusoftcomp/listener:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -437,7 +443,7 @@ services:
       - internal_network
     expose:
       - "514/udp"
-    # Note: Also depends on kafka-1 from infrastructure services
+    # Note: Also depends on postgresql and kafka-1 from infrastructure services
     # 512M: the listener asks for a 36 MB SO_RCVBUF (UdpReceiveBufferSizeBytes),
     # which the kernel doubles to ~73 MB once net.core.rmem_max allows it, and
     # that memory is charged to this limit. The process itself grows with
@@ -455,7 +461,7 @@ services:
   listener-2:
     container_name: listener-2
     hostname: listener-2
-    image: dolusoftcomp/listener:rc
+    image: dolusoftcomp/listener:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -472,7 +478,7 @@ services:
       - internal_network
     expose:
       - "514/udp"
-    # Note: Also depends on kafka-1 from infrastructure services
+    # Note: Also depends on postgresql and kafka-1 from infrastructure services
     # 512M: the listener asks for a 36 MB SO_RCVBUF (UdpReceiveBufferSizeBytes),
     # which the kernel doubles to ~73 MB once net.core.rmem_max allows it, and
     # that memory is charged to this limit. The process itself grows with
@@ -490,7 +496,7 @@ services:
   preprocessor:
     container_name: preprocessor
     hostname: preprocessor
-    image: dolusoftcomp/preprocessor:rc
+    image: dolusoftcomp/preprocessor:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -518,7 +524,7 @@ services:
   sinker:
     container_name: sinker
     hostname: sinker
-    image: dolusoftcomp/sinker:rc
+    image: dolusoftcomp/sinker:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -550,7 +556,7 @@ services:
     # See dolusoft/gecko-project-backend#452 (StoragePaths remarks) and #421.
     container_name: signexporter
     hostname: signexporter
-    image: dolusoftcomp/signexporter:rc
+    image: dolusoftcomp/signexporter:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -591,7 +597,7 @@ services:
   signimporter:
     container_name: signimporter
     hostname: signimporter
-    image: dolusoftcomp/signimporter:rc
+    image: dolusoftcomp/signimporter:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -621,7 +627,7 @@ services:
   filetransfer:
     container_name: filetransfer
     hostname: filetransfer
-    image: dolusoftcomp/filetransfer:rc
+    image: dolusoftcomp/filetransfer:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -715,7 +721,7 @@ services:
   contentapi:
     container_name: contentapi
     hostname: contentapi
-    image: dolusoftcomp/contentapi:rc
+    image: dolusoftcomp/contentapi:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -748,7 +754,7 @@ services:
   fileexporter:
     container_name: fileexporter
     hostname: fileexporter
-    image: dolusoftcomp/fileexporter:rc
+    image: dolusoftcomp/fileexporter:rc-pg
     depends_on:
       coreapi:
         condition: service_healthy
@@ -779,7 +785,7 @@ services:
   hotspotapi:
     container_name: hotspotapi
     hostname: hotspotapi
-    image: dolusoftcomp/hotspotapi:rc
+    image: dolusoftcomp/hotspotapi:rc-pg
     # Wait for healthy, not just started: hotspotapi reads its config from
     # coreapi at startup, gives up after ~15s and exits (139) otherwise.
     depends_on:
@@ -809,7 +815,7 @@ services:
   agenthub:
     container_name: agenthub
     hostname: agenthub
-    image: dolusoftcomp/agenthub:rc
+    image: dolusoftcomp/agenthub:rc-pg
     # Receives data from Gecko agents and manages them (enrollment, control
     # stream, commands). It reads its server certificate and the agent CA from
     # coreapi's certificate store; until both ids are set in its configuration
@@ -832,7 +838,7 @@ services:
     restart: always
     networks:
       - internal_network
-    # Note: Also depends on kafka and mongodb from infrastructure services
+    # Note: Also depends on kafka and postgresql from infrastructure services
     deploy:
       resources:
         limits:
