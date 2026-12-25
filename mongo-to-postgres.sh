@@ -52,9 +52,11 @@ confirm() {
 infra() { docker compose -f docker-infra-compose.yml "$@"; }
 apps() { docker compose -f docker-gecko-compose.yml "$@"; }
 
-# Under its final name only when it is complete: a full disk leaves the earlier file as it was.
+# Under its final name only when it is complete: a full disk leaves the earlier file as it was. Readable by everybody
+# whatever root's umask is, because a container such as the telemetry collector does not run as root.
 replace_file() {
     cp "$1" "$2.new" || die "$2 could not be written"
+    chmod 644 "$2.new"
     mv "$2.new" "$2" || die "$2 could not be written"
 }
 
@@ -119,13 +121,71 @@ without_comments() {
     sed 's/\r$//; /^[[:space:]]*#/d; /^[[:space:]]*$/d' "$1"
 }
 
-# One line for each volume with its settings, as compose reads them.
+# The file as compose reads it, passwords included.
+read_compose() {
+    rm -f "$SAVED/config.tmp"
+    (umask 077 && : > "$SAVED/config.tmp")
+    # Compose needs the key only to read the file; switch may add it later.
+    DATA_ENCRYPTION_KEY=unused docker compose --project-directory "$INSTALL_DIR" -f "$1" config > "$SAVED/config.tmp"
+}
+
+# One line for each volume with its settings.
 volume_definitions() {
-    docker compose --project-directory "$INSTALL_DIR" -f "$1" config > "$SAVED/config.tmp" || return 1
+    read_compose "$1" || return 1
     awk '/^[^ ]/ { inside = ($1 == "volumes:"); next }
          inside && /^  [^ ]/ { if (line != "") print line; line = "" }
          inside { line = line $0 }
          END { if (line != "") print line }' "$SAVED/config.tmp"
+}
+
+# "service NAME" for each service and "port NAME HOST-PORT->CONTAINER-PORT/PROTOCOL ADDRESS" for each published port.
+published_ports() {
+    read_compose "$1" || return 1
+    awk '
+        function flush() { if (target != "") print "port", service, published "->" target "/" protocol, address; target = "" }
+        { gsub(/"/, "") }
+        /^[^ ]/ { flush(); inside = ($1 == "services:"); next }
+        !inside { next }
+        /^  [^ ]/ { flush(); service = $1; sub(/:$/, "", service); print "service", service; ports = 0; next }
+        /^    [^ ]/ { flush(); ports = ($1 == "ports:"); next }
+        !ports { next }
+        $1 == "-" { flush(); published = address = protocol = ""; $1 = ""; $0 = $0 }
+        $1 == "target:" { target = $2 }
+        $1 == "published:" { published = $2 }
+        $1 == "protocol:" { protocol = $2 }
+        $1 == "host_ip:" { address = $2 }
+        END { flush() }' "$SAVED/config.tmp"
+}
+
+# A port that the operator changed in the installed file only would silently go back to the default. A service that is
+# only in one of the files is not a change.
+confirm_ports() {
+    published_ports "$1" > "$SAVED/ports.old" || die "$1 cannot be read; nothing was changed"
+    published_ports "$2" > "$SAVED/ports.new" || die "$2 cannot be read; nothing was changed"
+    _changed=$(awk '
+        NR == FNR { old[$0]; if ($1 == "service") in_old[$2]; next }
+        { new[$0]; if ($1 == "service") in_new[$2] }
+        END {
+            for (line in old) { split(line, part, " "); if (!(line in new) && part[2] in in_new) print "  - " substr(line, 6) }
+            for (line in new) { split(line, part, " "); if (!(line in old) && part[2] in in_old) print "  + " substr(line, 6) }
+        }' "$SAVED/ports.old" "$SAVED/ports.new" | sort -k 2)
+    rm -f "$SAVED/config.tmp" "$SAVED/ports.old" "$SAVED/ports.new"
+    [ -n "$_changed" ] || return 0
+    info "PUBLISHED PORTS THAT CHANGE (- installed, + new):"
+    info "$_changed"
+    [ "$YES" -eq 0 ] || die "With -y the ports must not change. Put your ports in $3, or run this without -y. Nothing was stopped"
+}
+
+# postgres-backup would stop at start with a wrong value.
+require_backup_settings() {
+    read_compose "$1" || die "$1 cannot be read; nothing was changed"
+    _time=$(awk '$1 == "BACKUP_TIME:" { gsub(/["\047]/, ""); print $2 }' "$SAVED/config.tmp")
+    _days=$(awk '$1 == "BACKUP_KEEP_DAYS:" { gsub(/["\047]/, ""); print $2 }' "$SAVED/config.tmp")
+    rm -f "$SAVED/config.tmp"
+    printf '%s\n' "$_time" | grep -Eq '^([01]?[0-9]|2[0-3]):[0-5][0-9]$' \
+        || die "BACKUP_TIME in $INSTALL_DIR/.env must be a time such as 02:30, not '$_time'. Nothing was stopped"
+    printf '%s\n' "$_days" | grep -Eq '^[0-9]+$' \
+        || die "BACKUP_KEEP_DAYS in $INSTALL_DIR/.env must be a number of days, not '$_days'. Nothing was stopped"
 }
 
 # With other volume settings a later "up" offers to create the volumes again, without their data.
@@ -134,8 +194,6 @@ require_same_volumes() {
     if [ -f "$SAVED/docker-infra-compose.yml" ]; then
         _current="$SAVED/docker-infra-compose.yml"
     fi
-    # Compose prints passwords too.
-    (umask 077 && : > "$SAVED/config.tmp")
     volume_definitions "$_current" > "$SAVED/volumes.old" || die "$_current cannot be read; nothing was changed"
     volume_definitions "$RELEASE_DIR/$INFRA_FILE" > "$SAVED/volumes.new" \
         || die "$INFRA_FILE does not work with $INSTALL_DIR/.env; nothing was changed"
@@ -151,8 +209,10 @@ prepare() {
     mkdir -p "$SAVED"
     chmod 700 "$SAVED"
     require_same_volumes
+    require_backup_settings "$RELEASE_DIR/$INFRA_FILE"
     show_difference "$INSTALL_DIR/docker-infra-compose.yml" "$RELEASE_DIR/$INFRA_FILE" docker-infra-compose.yml
     show_difference config/otel-collector-config.yml "$RELEASE_DIR/config/otel-collector-config.yml" config/otel-collector-config.yml
+    confirm_ports docker-infra-compose.yml "$RELEASE_DIR/$INFRA_FILE" "$RELEASE_DIR/$INFRA_FILE"
     confirm "Your own changes must be in these files in $RELEASE_DIR. Add PostgreSQL and restart the telemetry collector?"
 
     if [ ! -f "$SAVED/docker-infra-compose.yml" ]; then
@@ -162,7 +222,9 @@ prepare() {
     save_mongo_version
 
     mkdir -p config/postgres
+    chmod 755 config/postgres
     replace_file "$RELEASE_DIR/config/postgres/backup.sh" config/postgres/backup.sh
+    replace_file "$RELEASE_DIR/config/start-gecko.sh" config/start-gecko.sh
     replace_file "$RELEASE_DIR/$INFRA_FILE" docker-infra-compose.yml
     # A bind-mounted volume needs its directory.
     sed -n 's/^ *device: \(.*postgres-data\)[[:space:]]*$/\1/p' docker-infra-compose.yml | while read -r _dir; do
@@ -176,10 +238,27 @@ prepare() {
 
 # The new file sends a failed database backup to the topic that the alert rule reads.
 use_new_collector_config() {
+    _collector=$(infra ps -q otelcollector)
     replace_file "$RELEASE_DIR/config/otel-collector-config.yml" config/otel-collector-config.yml
-    if [ -n "$(infra ps -q otelcollector)" ]; then
-        infra restart otelcollector
+    if [ -z "$_collector" ] || restart_collector; then
+        return
     fi
+
+    docker logs --tail 5 "$_collector" >&2
+    replace_file "$SAVED/otel-collector-config.yml" config/otel-collector-config.yml
+    if restart_collector; then
+        die "PostgreSQL is running, but the telemetry collector does not run with the new configuration (its log is above).
+It runs with the earlier one again. Correct $RELEASE_DIR/config/otel-collector-config.yml, then run 'prepare' again"
+    fi
+    die "PostgreSQL is running, but the telemetry collector does not run, neither with the new nor with the earlier
+configuration, which is in place again. Gecko's logs and metrics are not stored. Look at: docker logs otel-collector"
+}
+
+# "restart: always" hides a container that stops at once; the number of its restarts does not.
+restart_collector() {
+    infra restart otelcollector || return 1
+    sleep 15
+    [ "$(docker inspect -f '{{.State.Running}} {{.RestartCount}}' "$_collector")" = "true 0" ]
 }
 
 # The file that 'rollback' starts again. Taken anew by each command, so later changes to the install are in it.
@@ -236,6 +315,8 @@ check() {
     require_usable_encryption_key
     save_mongo_version
     write_new_version
+    confirm_ports "$SAVED/docker-gecko-compose.yml" "$SAVED/new-version.yml" "$RELEASE_DIR/docker-gecko-compose.yml"
+    require_backup_settings docker-infra-compose.yml
     mongo_dump --db admin --collection system.version > /dev/null || die "A MongoDB backup is not possible. Nothing was stopped"
     transfer check || die "Solve the problems above and run '$COMMAND' again; if PostgreSQL already has rows, use 'switch --recreate-database'.
 Nothing was stopped. The report is in $SAVED/reports"
@@ -290,7 +371,7 @@ backup_mongo() {
     _dump="$SAVED/mongo-$(date -u +%Y%m%dT%H%M%SZ).archive.gz"
     info "Backing up MongoDB to $_dump"
     (umask 077 && : > "$SAVED/mongo.partial")
-    mongo_dump > "$SAVED/mongo.partial" || die "The MongoDB backup failed; the services are stopped. Run 'switch' again or 'rollback'"
+    mongo_dump > "$SAVED/mongo.partial" || die "The MongoDB backup failed"
     mv "$SAVED/mongo.partial" "$_dump"
 }
 
@@ -301,6 +382,10 @@ set_mongo_expiry() {
         const admin = connect("mongodb://" + user + ":" + password + "@127.0.0.1/admin");
         admin.adminCommand({ setParameter: 1, ttlMonitorEnabled: '"$1"' });' >/dev/null
 }
+
+# In the PostgreSQL volume: its data is what Gecko uses. gecko-setup.sh looks for it when an install finds the volumes of
+# both databases.
+IN_USE_MARK=/var/lib/postgresql/data/gecko-uses-this-database
 
 recreate_database() {
     _exists=$(docker exec postgresql psql -U gecko -d postgres -Atc "SELECT 1 FROM pg_database WHERE datname = 'gecko'")
@@ -332,26 +417,32 @@ switch() {
     docker compose --project-directory "$INSTALL_DIR" -f "$SAVED/new-version.yml" pull
 
     info "Stopping the services"
+    trap explain_unfinished_switch EXIT
+    trap 'exit 130' HUP INT TERM
     stop_apps
     backup_mongo
-
     # MongoDB deletes expired records by itself; during the copy that would look like a service still writing.
-    trap 'set_mongo_expiry true' EXIT
-    trap 'exit 130' HUP INT TERM
+    EXPIRY_IS_OFF=1
     set_mongo_expiry false
-
-    if ! transfer run; then
-        info "The services are stopped and MongoDB is unchanged. Either"
-        info "  solve the problems above and run 'switch' again, with --recreate-database if the report says that"
-        info "  PostgreSQL already has rows, or"
-        info "  run 'rollback' to start the MongoDB version again"
-        die "The transfer stopped. The report is in $SAVED/reports"
-    fi
+    transfer run || die "The transfer stopped. The report is in $SAVED/reports"
 
     remove_apps
+    docker exec --user postgres postgresql touch "$IN_USE_MARK"
     date -u +%Y-%m-%dT%H:%M:%SZ > "$SAVED/switched"
     trap - EXIT HUP INT TERM
     start_postgres_version
+}
+
+EXPIRY_IS_OFF=0
+
+explain_unfinished_switch() {
+    if [ "$EXPIRY_IS_OFF" -eq 1 ]; then
+        set_mongo_expiry true || info "WARNING: MongoDB does not delete expired records until its container restarts"
+    fi
+    info "The switch did not finish. Gecko's services are stopped; the data in MongoDB is unchanged. Either"
+    info "  solve the problem above and run 'switch' again, with --recreate-database if it says that PostgreSQL"
+    info "  already has rows, or"
+    info "  run 'rollback' to start the MongoDB version again"
 }
 
 # Also the way on when an earlier 'switch' copied the data but could not start everything.
@@ -370,19 +461,36 @@ then run 'switch' again, which now only starts the services, or 'rollback'"
         info "WARNING: The daily database backup is NOT running. Correct the error above (BACKUP_DIR in $INSTALL_DIR/.env?), then run"
         info "  docker compose -f $INSTALL_DIR/docker-infra-compose.yml up -d postgres-backup"
     fi
+
+    for _unit in /etc/systemd/system/gecko.service /etc/init.d/gecko; do
+        if [ -f "$_unit" ] && ! grep -q start-gecko.sh "$_unit"; then
+            info "$_unit was made by an earlier version. Let it start Gecko with: sh $INSTALL_DIR/config/start-gecko.sh (see INSTALL.md)"
+        fi
+    done
 }
 
 rollback() {
     confirm "This starts the MongoDB version again. What was saved since the switch stays behind in PostgreSQL. Continue?"
+    trap explain_unfinished_rollback EXIT
+    trap 'exit 130' HUP INT TERM
     stop_apps
     remove_apps
+    docker exec postgresql rm -f "$IN_USE_MARK" \
+        || info "WARNING: PostgreSQL's volume is still marked as in use. If you uninstall Gecko, do not keep this volume"
+    # It would go on saving the old copy.
+    infra rm --stop --force postgres-backup || info "WARNING: postgres-backup could not be removed; it saves a database that is not in use"
     rm -f "$SAVED/switched"
     if runs_on_postgres docker-gecko-compose.yml; then
         replace_file "$SAVED/docker-gecko-compose.yml" docker-gecko-compose.yml
     fi
     set_mongo_expiry true
     apps up -d
+    trap - EXIT HUP INT TERM
     info "Gecko runs on MongoDB. The next 'switch' needs --recreate-database if data was already copied"
+}
+
+explain_unfinished_rollback() {
+    info "The rollback did not finish, so not all of Gecko's services run. Solve the problem above and run 'rollback' again"
 }
 
 COMMAND="${1:-}"

@@ -50,11 +50,11 @@ report_failure() {
     fi
 }
 
-# The time in .last-success or .first-start, 0 when there is none.
+# The time in a file, 0 when there is none.
 saved_time() {
     _time=0
-    if [ -f "$BACKUP_DIR/$1" ]; then
-        _time=$(cat "$BACKUP_DIR/$1")
+    if [ -f "$1" ]; then
+        _time=$(cat "$1")
     fi
     case "$_time" in
         ''|*[!0-9]*) _time=0 ;;
@@ -72,7 +72,7 @@ is_due() {
     if [ "$_scheduled" -gt "$(date +%s)" ]; then
         _scheduled=$((_scheduled - 86400))
     fi
-    [ "$(saved_time .last-success)" -lt "$_scheduled" ]
+    [ "$(saved_time "$BACKUP_DIR/.last-success")" -lt "$_scheduled" ]
 }
 
 # One backup or restore at a time. The lock goes away with the process.
@@ -111,26 +111,43 @@ backup_or_report() {
     fi
 }
 
+# For a problem that is found again every few minutes. The time is kept in the container, not in BACKUP_DIR, which can be
+# the problem.
+report_hourly() {
+    if [ $(( $(date +%s) - $(saved_time /tmp/last-report) )) -ge 3600 ]; then
+        date +%s > /tmp/last-report
+        report_failure "$1"
+    else
+        log "ERROR: $1" >&2
+    fi
+}
+
 check() {
-    _last=$(saved_time .last-success)
+    _last=$(saved_time "$BACKUP_DIR/.last-success")
     if [ "$_last" -eq 0 ]; then
         # A new install is not overdue before its first backup had its chance.
-        _last=$(saved_time .first-start)
+        _last=$(saved_time "$BACKUP_DIR/.first-start")
     fi
     _age=$(( $(date +%s) - _last ))
     if [ "$_age" -gt $((BACKUP_MAX_AGE_HOURS * 3600)) ]; then
         # Also from here: a backup that hangs never reports a failure.
-        report_failure "No successful PostgreSQL backup in the last $BACKUP_MAX_AGE_HOURS hours"
+        report_hourly "No successful PostgreSQL backup in the last $BACKUP_MAX_AGE_HOURS hours"
         exit 1
     fi
     echo "Last successful backup, or first start: $((_age / 3600)) hours ago"
 }
 
+# Docker starts the container again and again, so once an hour is enough here too.
+stop_with_wrong_setting() {
+    report_hourly "The PostgreSQL backup failed: $1"
+    exit 1
+}
+
 run() {
     trap 'exit 0' TERM INT
-    date -u -d "2026-01-01 $BACKUP_TIME" +%s >/dev/null 2>&1 || die "BACKUP_TIME must be a time such as 02:30"
+    date -u -d "2026-01-01 $BACKUP_TIME" +%s >/dev/null 2>&1 || stop_with_wrong_setting "BACKUP_TIME must be a time such as 02:30"
     case "$BACKUP_KEEP_DAYS" in
-        ''|*[!0-9]*) die "BACKUP_KEEP_DAYS must be a number of days" ;;
+        ''|*[!0-9]*) stop_with_wrong_setting "BACKUP_KEEP_DAYS must be a number of days" ;;
     esac
     log "Daily backup at $BACKUP_TIME UTC, kept for $BACKUP_KEEP_DAYS days"
 

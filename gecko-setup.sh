@@ -604,7 +604,7 @@ check_prerequisites() {
     # The new compose files would start Gecko with an empty PostgreSQL database. Only the backend images tell the
     # two apart: an infrastructure file with PostgreSQL also exists in installs whose services still use MongoDB.
     if [ -f "$INSTALL_DIR/docker-gecko-compose.yml" ] &&
-        ! grep -Eq '^[[:space:]]*image:.*/coreapi:[^[:space:]]*-pg' "$INSTALL_DIR/docker-gecko-compose.yml"; then
+        ! uses_postgres_images; then
         log_error "The install in $INSTALL_DIR keeps its data in MongoDB. Move it with mongo-to-postgres.sh first,"
         log_error "see 'Moving an Install from MongoDB to PostgreSQL' in INSTALL.md"
         exit 1
@@ -881,6 +881,15 @@ install_dependencies() {
     fi
 }
 
+# Set in the PostgreSQL volume when its data is what Gecko uses: by an install that began with PostgreSQL, and by
+# mongo-to-postgres.sh, which also takes it away on a rollback.
+IN_USE_MARK=gecko-uses-this-database
+
+uses_postgres_images() {
+    [ -f "$INSTALL_DIR/docker-gecko-compose.yml" ] &&
+        grep -Eq '^[[:space:]]*image:.*/coreapi:[^[:space:]]*-pg' "$INSTALL_DIR/docker-gecko-compose.yml"
+}
+
 # An uninstall can keep the volumes. After Docker is installed, because it lists them.
 require_no_mongodb_data() {
     if ! command -v docker >/dev/null; then
@@ -895,7 +904,24 @@ require_no_mongodb_data() {
             log_error "PostgreSQL' in INSTALL.md. To start empty: docker volume rm $_mongodb_volume"
             exit 1
         fi
+
+        # The compose files also create a MongoDB volume for an install that began with PostgreSQL. When its first
+        # installation stopped halfway, there is no mark yet, but the new files are there.
+        if ! is_marked_in_use "$_postgres_volume" &&
+            { ! uses_postgres_images || [ -d "$INSTALL_DIR/before-postgres" ]; }; then
+            log_error "The Docker volumes $_mongodb_volume and $_postgres_volume are from an install that still used MongoDB,"
+            log_error "or went back to it. This version would start with an empty or old PostgreSQL database"
+            log_error "To keep the data: install the earlier version again and move it, see 'Moving an Install from MongoDB to"
+            log_error "PostgreSQL' in INSTALL.md. To start empty: docker volume rm $_mongodb_volume $_postgres_volume"
+            exit 1
+        fi
     done
+}
+
+# A volume with a device setting (the mounted HDD variant) is only mounted while a container uses it.
+is_marked_in_use() {
+    _path=$(docker volume inspect -f '{{with .Options.device}}{{.}}{{else}}{{.Mountpoint}}{{end}}' "$1")
+    [ -f "$_path/$IN_USE_MARK" ]
 }
 
 # ============================================================================
@@ -1257,8 +1283,9 @@ EOF
         if [ "$VERBOSE" -eq 1 ]; then
             log_verbose ".env file created at $INSTALL_DIR/.env"
             log_verbose ".env file permissions: $(ls -l "$INSTALL_DIR/.env" | awk '{print $1, $3, $4}')"
-            log_verbose ".env file contents (secrets masked):"
-            sed -E 's/^([A-Z_]*(PASSWORD|TOKEN|SECRET|KEY)[A-Z_]*)=.*/\1="***MASKED***"/' "$INSTALL_DIR/.env" | while IFS= read -r line; do
+            log_verbose ".env file contents (only values known to be harmless are shown):"
+            sed -En '/^(DOCKERHUB_USERNAME|KAFKA_EXTERNAL_HOST|ADMIN_BIND_ADDRESS|OTEL_ENDPOINT|BACKUP_DIR|BACKUP_TIME|BACKUP_KEEP_DAYS)=/{p;d;}
+                s/^([^#=]*)=.*/\1=***MASKED***/p' "$INSTALL_DIR/.env" | while IFS= read -r line; do
                 log_verbose "  $line"
             done
         fi
@@ -1352,9 +1379,10 @@ start_infrastructure() {
     # Start services
     log_info "Starting infrastructure services..."
     log_verbose "Current working directory: $(pwd)"
-    log_verbose "Running: docker compose -f docker-infra-compose.yml up -d"
+    log_verbose "Running: docker compose -f docker-infra-compose.yml up -d, without postgres-backup"
 
-    if ! docker compose -f docker-infra-compose.yml up -d; then
+    if ! docker compose -f docker-infra-compose.yml config --services | grep -vx postgres-backup |
+        xargs docker compose -f docker-infra-compose.yml up -d; then
         log_error "Failed to start infrastructure services"
         exit 1
     fi
@@ -1428,6 +1456,13 @@ start_infrastructure() {
     fi
 
     wait_for_postgresql
+    docker compose -f docker-infra-compose.yml exec -T --user postgres postgresql touch "/var/lib/postgresql/data/$IN_USE_MARK"
+
+    # Separately: when it cannot start (BACKUP_DIR), the install goes on.
+    if ! docker compose -f docker-infra-compose.yml up -d --no-deps postgres-backup; then
+        log_warning "The daily database backup is NOT running. Check BACKUP_DIR in $INSTALL_DIR/.env, then run:"
+        log_warning "docker compose -f $INSTALL_DIR/docker-infra-compose.yml up -d postgres-backup"
+    fi
 
     log_success "Infrastructure services started"
 }
@@ -1572,10 +1607,7 @@ depend() {
 start() {
     ebegin "Starting Gecko Platform"
     cd /opt/gecko
-    docker compose -f docker-infra-compose.yml up -d
-    sleep 30
-    docker compose -f docker-infra-compose.yml up -d --wait --wait-timeout 300 postgresql &&
-        docker compose -f docker-gecko-compose.yml up -d
+    sh config/start-gecko.sh
     eend $?
 }
 
@@ -1606,7 +1638,7 @@ After=docker.service
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=$INSTALL_DIR
-ExecStart=/bin/sh -c 'docker compose -f docker-infra-compose.yml up -d && sleep 30 && docker compose -f docker-infra-compose.yml up -d --wait --wait-timeout 300 postgresql && docker compose -f docker-gecko-compose.yml up -d'
+ExecStart=/bin/sh config/start-gecko.sh
 ExecStop=/bin/sh -c 'docker compose -f docker-gecko-compose.yml down && docker compose -f docker-infra-compose.yml down'
 TimeoutStartSec=900
 
@@ -1882,6 +1914,7 @@ main() {
     # Set up logging
     mkdir -p "$INSTALL_DIR/logs" 2>/dev/null || true
     LOG_FILE="$INSTALL_DIR/logs/install-$(date +%Y%m%d-%H%M%S).log"
+    (umask 077 && : > "$LOG_FILE")
 
     # Print banner
     log_info ""

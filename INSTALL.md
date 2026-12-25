@@ -100,6 +100,7 @@ Hosted files:
 │   ├── log-retention.xml              # ClickHouse log TTL (1 day)
 │   ├── otel-collector-config.yml      # OTEL routing config
 │   ├── nginx.conf                     # nginx-lb UDP load balancer config (syslog 514)
+│   ├── start-gecko.sh                 # Starts Gecko in the right order
 │   ├── postgres/
 │   │   └── backup.sh                  # Daily PostgreSQL backup, and restore
 │   ├── ldap/
@@ -132,6 +133,7 @@ Hosted files:
 │   ├── log-retention.xml
 │   ├── otel-collector-config.yml
 │   ├── nginx.conf
+│   ├── start-gecko.sh
 │   ├── postgres/
 │   │   └── backup.sh
 │   ├── ldap/
@@ -524,13 +526,15 @@ curl -sSL https://raw.githubusercontent.com/dolusoft/gecko-setup/refs/heads/main
 ```
 
 **Verbose mode** shows detailed debugging information including:
-- .env file contents (passwords and tokens masked)
+- .env file contents
 - Docker Compose configuration validation
 - MongoDB container environment variables
 - Docker container status and details
 - Health check progress with attempt numbers and elapsed time
 - Container status for each service during health checks
 - Container logs if health checks timeout
+
+In `.env`, only values that are known to be harmless are shown.
 
 Use `-v` or `--verbose` when troubleshooting authentication, configuration, or startup issues.
 
@@ -698,18 +702,11 @@ docker compose -f docker-gecko-compose.yml ps
 ### Start Services
 
 ```bash
-cd /opt/gecko
-
-# Start infrastructure first
-docker compose -f docker-infra-compose.yml up -d
-
-# Wait for infrastructure to be ready
-sleep 30
-docker compose -f docker-infra-compose.yml up -d --wait --wait-timeout 300 postgresql
-
-# Start application services
-docker compose -f docker-gecko-compose.yml up -d
+# Infrastructure, then the application services when PostgreSQL is ready, then the database backup
+sh /opt/gecko/config/start-gecko.sh
 ```
+
+When `postgres-backup` cannot start, the script says so and starts Gecko all the same.
 
 ### Stop Services
 
@@ -780,7 +777,8 @@ Needed first:
   before they change anything: see [Changing SERVICE_PASSWORD](#changing-service_password).
 - **Your own changes** to the compose files and `config/otel-collector-config.yml` made in the copy of this repository
   too: other ports, limits, volumes. The script uses the files of the copy, shows what differs from the installed ones and
-  asks before it continues. The image tags need no change: an install on `staging` or `latest` gets `staging-pg` or `latest-pg`.
+  asks before it continues. Changed published ports are listed again, and with `-y` the script stops at them.
+  The image tags need no change: an install on `staging` or `latest` gets `staging-pg` or `latest-pg`.
 
 Put a copy of this repository in another directory than `/opt/gecko` and run there, as root:
 
@@ -802,6 +800,15 @@ sh mongo-to-postgres.sh switch
 database backup, then encrypt `.env` again. Everybody has to sign in again once. Syslog that arrives over
 UDP while Gecko is stopped is lost.
 
+Between `prepare` and `switch`, do not run `docker compose -f docker-infra-compose.yml up -d` without a service name. It
+recreates the containers whose settings are different in the new file, and it starts `postgres-backup`, which then backs up
+a database that is still empty.
+
+With `--enable-systemd`: a start script from an earlier version does not wait for PostgreSQL, and it does not start Gecko when
+`postgres-backup` cannot start. After `switch`, use `ExecStart=/bin/sh /opt/gecko/config/start-gecko.sh` and
+`TimeoutStartSec=900` in `/etc/systemd/system/gecko.service`, then run `systemctl daemon-reload`. On Alpine Linux, call the same
+script in `start()` of `/etc/init.d/gecko`.
+
 If the transfer finds a problem, Gecko stays stopped and the script says what to do. The reports, the MongoDB
 dump (it holds secrets) and the old compose files are in `/opt/gecko/before-postgres`.
 
@@ -820,6 +827,10 @@ If the host went down during the copy, the MongoDB version starts again after th
 **Going back:** `sh mongo-to-postgres.sh rollback` starts the old images on MongoDB, which the transfer does not
 change. What was saved in Gecko after the switch stays behind in PostgreSQL. To try again later, use
 `switch --recreate-database`: it saves the PostgreSQL database to `before-postgres`, then empties it.
+
+`rollback` removes `postgres-backup`: it would go on saving the old copy in PostgreSQL. **After a rollback there is no daily
+backup**, because it never included MongoDB. Back MongoDB up yourself, as before the move. The next `switch` starts
+`postgres-backup` again, and so does `docker compose -f docker-infra-compose.yml up -d` without a service name.
 
 Keep MongoDB and `before-postgres` until you are sure that you will not go back.
 
@@ -906,8 +917,8 @@ them the stored secrets in a backup cannot be read. ClickHouse and MinIO are not
 - the same error goes to Gecko's own logs, as service `gecko.postgres-backup` with level `Error`. The alert rule
   `gecko-postgres-backup-failed` finds it, but nobody gets a message until you add the rule to a policy with a channel
   and recipients. It does not notice a `postgres-backup` container that is stopped;
-- after 26 hours without a good backup the container is `unhealthy`, and the rule finds this too. Watch this from outside Gecko as well,
-  because Gecko cannot send alerts while its own database is down:
+- after 26 hours without a good backup the container is `unhealthy`, and the rule finds this too, at most once an hour.
+  Watch this from outside Gecko as well, because Gecko cannot send alerts while its own database is down:
 
 ```bash
 docker inspect -f '{{.State.Health.Status}}' postgres-backup   # healthy
@@ -1038,6 +1049,10 @@ curl -sSL https://raw.githubusercontent.com/dolusoft/gecko-setup/refs/heads/main
 - If .env is encrypted, you MUST enter the correct vault password to decrypt it
 - Without decrypting .env, containers cannot be stopped properly (environment variables won't match)
 - The PostgreSQL backups in `BACKUP_DIR` (`/var/backups/gecko-postgres`) are not removed
+- A later install stops when it finds a kept MongoDB volume (`gecko_objectdata`) whose data is not in PostgreSQL: there is no
+  PostgreSQL volume, or the install was never switched, or it was rolled back. It would start empty or with old data. To keep
+  the data, install the earlier version again and [move it](#moving-an-install-from-mongodb-to-postgresql); to start
+  empty, delete the volumes that the message names
 
 ---
 
