@@ -366,8 +366,13 @@ stop_apps() {
     # First, so that it does not start one of the others again.
     apps stop updater
     apps stop
-    _running=$(app_containers | tr '\n' ' ')
-    [ -z "$_running" ] || die "Still running, stop them with 'docker stop': $_running"
+    # Docker can list a container as running for a moment after compose reported it as stopped.
+    _tries=0
+    while _running=$(app_containers | tr '\n' ' '); [ -n "$_running" ]; do
+        _tries=$((_tries + 1))
+        [ "$_tries" -lt 15 ] || die "Still running, stop them with 'docker stop': $_running"
+        sleep 1
+    done
 }
 
 # "restart: always" starts a stopped container again after a reboot, and it would write to its own database.
