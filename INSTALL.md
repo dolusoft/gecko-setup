@@ -933,17 +933,40 @@ to the current database and swaps the two at the end, so a restore that fails ch
 
 ```bash
 cd /opt/gecko
+ansible-vault decrypt .env   # only if .env is encrypted; docker compose cannot read it otherwise
 docker compose -f docker-gecko-compose.yml stop
 docker exec postgres-backup sh /backup.sh restore gecko-20260101T023000Z.dump
 docker compose -f docker-gecko-compose.yml up -d
+ansible-vault encrypt .env   # only if it was encrypted
 
 # The replaced database is kept. Delete it when everything works; the next restore needs that.
 docker exec postgres-backup dropdb gecko_before_restore
 ```
 
-On a new host: install Gecko with the old `SERVICE_PASSWORD`, `SHARED_PASSWORD` and `DATA_ENCRYPTION_KEY`, copy the
-file into `BACKUP_DIR`, then restore as above. If the old `.env` had a `DATA_ENCRYPTION_KEY_PREVIOUS`, add it to the
-new one. Start the same or a newer Gecko version than the one the backup is from.
+**Restore on an empty server.** You need the backup file, the old `SERVICE_PASSWORD`, `SHARED_PASSWORD` and
+`DATA_ENCRYPTION_KEY`, and the same or a newer Gecko version than the one the backup is from.
+
+1. Install Gecko with the old values. The installer asks for the two passwords but **not for the key**: without it, it
+   generates a new one. As root:
+
+   ```bash
+   read -r DATA_ENCRYPTION_KEY   # paste the old key
+   export DATA_ENCRYPTION_KEY
+   curl -sSL https://raw.githubusercontent.com/dolusoft/gecko-setup/refs/heads/main/gecko-setup.sh | sh
+   ```
+
+2. If the old `.env` had a `DATA_ENCRYPTION_KEY_PREVIOUS`, put it in the new one (decrypt it first).
+3. Copy the backup file into `BACKUP_DIR`. Its owner and mode do not matter.
+4. Restore it as above. The tables that the new install has already created are replaced. Give the name of the file you
+   copied: `list` also shows the new server's own backups, and the first of them is an empty database.
+
+Users, settings and data sources are then those of the old server. The logs in ClickHouse and the files in MinIO are not
+in the backup.
+
+If `coreapi` keeps restarting after the restore, look at `docker logs coreapi`. "The stored value cannot be decrypted: it
+was saved with the data encryption key ..." means a wrong `DATA_ENCRYPTION_KEY`; "Failed to load certificate" with "pad
+block corrupted" means a wrong `SHARED_PASSWORD`. Correct it in `.env` and run
+`docker compose -f docker-gecko-compose.yml up -d`; the restore does not have to be repeated.
 
 ### Changing the PostgreSQL Image
 
