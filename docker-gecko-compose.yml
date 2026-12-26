@@ -1,3 +1,8 @@
+# stop_grace_period: 45s is on every service that runs TaskManager, which saves the final state of its tasks only
+# after all other hosted services have stopped. .NET gives those 30 s in all (HostOptions.ShutdownTimeout) and
+# TaskManager then still takes up to 5 s, so with 30 s Docker would kill the process during that save. The other 10 s
+# are for closing connections and flushing logs. A service that stops sooner does not wait.
+# TimeoutStopSec in gecko-setup.sh has to cover the longest chain of depends_on: 4 x 45 s here, 190 s in the infrastructure.
 services:
   # Gecko application services
   # Note: Start infrastructure services first with docker-infra-compose.yml and wait until postgresql is
@@ -141,6 +146,7 @@ services:
     container_name: coreapi
     hostname: coreapi
     image: dolusoftcomp/coreapi:rc-pg
+    stop_grace_period: 45s
     restart: always
     environment:
       - CORE_API=http://coreapi:8080
@@ -241,6 +247,7 @@ services:
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -266,6 +273,7 @@ services:
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -292,6 +300,7 @@ services:
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -317,6 +326,7 @@ services:
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -342,6 +352,7 @@ services:
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
+    stop_grace_period: 45s
     restart: always
     healthcheck:
       test: [ "CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/healthz" ]
@@ -381,6 +392,7 @@ services:
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -411,6 +423,7 @@ services:
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
       - CORE_API=http://coreapi:8080
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -438,6 +451,7 @@ services:
       - SHARED_PASSWORD=${SHARED_PASSWORD}
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -473,6 +487,7 @@ services:
       - SHARED_PASSWORD=${SHARED_PASSWORD}
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -508,6 +523,7 @@ services:
       - SHARED_PASSWORD=${SHARED_PASSWORD}
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -534,6 +550,7 @@ services:
       - SHARED_PASSWORD=${SHARED_PASSWORD}
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -568,7 +585,7 @@ services:
       - CORE_API=http://coreapi:8080
     volumes:
       - signexporter-data:/app/data
-    stop_grace_period: 30s
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -609,6 +626,7 @@ services:
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - CORE_API=http://coreapi:8080
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -640,6 +658,7 @@ services:
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - CORE_API=http://coreapi:8080
       - IDENTITY_API=https://identityapi:8081
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -733,6 +752,7 @@ services:
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
       - DOTNET_gcServer=0
       - DOTNET_GCConserveMemory=9
+    stop_grace_period: 45s
     restart: always
     healthcheck:
       test: [ "CMD", "wget", "--no-verbose", "--tries=1", "--spider", "http://localhost:8080/healthz" ]
@@ -769,6 +789,7 @@ services:
       # Workstation GC + aggressive memory return: much smaller working set on this tight host.
       - DOTNET_gcServer=0
       - DOTNET_GCConserveMemory=9
+    stop_grace_period: 45s
     restart: always
     networks:
       - internal_network
@@ -800,6 +821,7 @@ services:
       - DATA_ENCRYPTION_KEY=${DATA_ENCRYPTION_KEY:?see INSTALL.md}
       - DATA_ENCRYPTION_KEY_PREVIOUS=${DATA_ENCRYPTION_KEY_PREVIOUS:-}
       - SERVICE_PASSWORD=${SERVICE_PASSWORD}
+    stop_grace_period: 45s
     restart: always
     networks:
         - internal_network

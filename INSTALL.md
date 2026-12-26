@@ -720,6 +720,9 @@ docker compose -f docker-gecko-compose.yml down
 docker compose -f docker-infra-compose.yml down
 ```
 
+This usually takes seconds. When services do not react, it can take up to 3 minutes for the applications and another
+3 minutes for the infrastructure. Do not shorten it with `-t`: the services save the final state of their tasks while they stop.
+
 ### Restart Services
 
 ```bash
@@ -805,9 +808,10 @@ recreates the containers whose settings are different in the new file, and it st
 a database that is still empty.
 
 With `--enable-systemd`: a start script from an earlier version does not wait for PostgreSQL, and it does not start Gecko when
-`postgres-backup` cannot start. After `switch`, use `ExecStart=/bin/sh /opt/gecko/config/start-gecko.sh` and
-`TimeoutStartSec=900` in `/etc/systemd/system/gecko.service`, then run `systemctl daemon-reload`. On Alpine Linux, call the same
-script in `start()` of `/etc/init.d/gecko`.
+`postgres-backup` cannot start. It also gives a stop only 90 s, which can be too short. After `switch`, use
+`ExecStart=/bin/sh /opt/gecko/config/start-gecko.sh`, `TimeoutStartSec=900` and `TimeoutStopSec=450` in
+`/etc/systemd/system/gecko.service`, then run `systemctl daemon-reload`. On Alpine Linux, call the same script in `start()` of
+`/etc/init.d/gecko`.
 
 If the transfer finds a problem, Gecko stays stopped and the script says what to do. The reports, the MongoDB
 dump (it holds secrets) and the old compose files are in `/opt/gecko/before-postgres`.

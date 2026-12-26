@@ -1641,6 +1641,9 @@ WorkingDirectory=$INSTALL_DIR
 ExecStart=/bin/sh config/start-gecko.sh
 ExecStop=/bin/sh -c 'docker compose -f docker-gecko-compose.yml down && docker compose -f docker-infra-compose.yml down'
 TimeoutStartSec=900
+# The longest stop is 180 s for the applications, then 190 s for the infrastructure (stop_grace_period).
+# With the default of 90 s, systemd would end "down" halfway.
+TimeoutStopSec=450
 
 [Install]
 WantedBy=multi-user.target
