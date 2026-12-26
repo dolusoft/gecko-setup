@@ -317,6 +317,8 @@ check() {
     write_new_version
     confirm_ports "$SAVED/docker-gecko-compose.yml" "$SAVED/new-version.yml" "$RELEASE_DIR/docker-gecko-compose.yml"
     require_backup_settings docker-infra-compose.yml
+    _others=$(other_app_containers)
+    [ -z "$_others" ] || info "NOTE: These containers run a Gecko image but are not in docker-gecko-compose.yml. Stop them before 'switch': $_others"
     mongo_dump --db admin --collection system.version > /dev/null || die "A MongoDB backup is not possible. Nothing was stopped"
     transfer check || die "Solve the problems above and run '$COMMAND' again; if PostgreSQL already has rows, use 'switch --recreate-database'.
 Nothing was stopped. The report is in $SAVED/reports"
@@ -339,6 +341,25 @@ app_containers() {
     docker ps -q "$@" | while read -r _id; do
         docker inspect -f '{{.Name}} {{.Config.Image}}' "$_id"
     done | sed -n '/dolusoftcomp\/\(minio\|mc\):/d; s/^\/\([^ ]*\) .*dolusoftcomp\/.*/\1/p'
+}
+
+# A service that runs from a compose file of its own, for example AgentHub. This script does not stop it, and the copy
+# cannot start while it is connected to MongoDB. By container name, because the updater can recreate a container.
+other_app_containers() {
+    read_compose docker-gecko-compose.yml || die "docker-gecko-compose.yml cannot be read; nothing was changed"
+    { sed -n 's/^    container_name: *//p' "$SAVED/config.tmp"; apps ps -a --format '{{.Names}}'; } > "$SAVED/own-containers"
+    rm -f "$SAVED/config.tmp"
+    app_containers "$@" | grep -vxF -f "$SAVED/own-containers" | tr '\n' ' '
+    rm -f "$SAVED/own-containers"
+}
+
+# Before anything is stopped: found later, it would leave Gecko down until somebody stops it.
+require_no_other_apps() {
+    _others=$(other_app_containers)
+    [ -z "$_others" ] || die "These containers run a Gecko image but are not in $INSTALL_DIR/docker-gecko-compose.yml: $_others
+Stop them first, and start them again afterwards with the version that belongs to the database. Nothing was stopped"
+    _others=$(other_app_containers --all)
+    [ -z "$_others" ] || info "These stopped containers are not in docker-gecko-compose.yml but run a Gecko image. They will be REMOVED: $_others"
 }
 
 stop_apps() {
@@ -376,7 +397,12 @@ backup_mongo() {
 }
 
 set_mongo_expiry() {
-    docker exec mongodb mongosh --quiet --nodb --eval '
+    # In a container of its own: mongosh counts against the memory limit of the container it runs in, and MongoDB gets
+    # killed when that limit is small.
+    MONGO_INITDB_ROOT_USERNAME=$(docker exec mongodb printenv MONGO_INITDB_ROOT_USERNAME) \
+    MONGO_INITDB_ROOT_PASSWORD=$(docker exec mongodb printenv MONGO_INITDB_ROOT_PASSWORD) \
+        docker run --rm --network container:mongodb -e MONGO_INITDB_ROOT_USERNAME -e MONGO_INITDB_ROOT_PASSWORD \
+        "$(docker inspect -f '{{.Config.Image}}' mongodb)" mongosh --quiet --nodb --eval '
         const user = encodeURIComponent(process.env.MONGO_INITDB_ROOT_USERNAME);
         const password = encodeURIComponent(process.env.MONGO_INITDB_ROOT_PASSWORD);
         const admin = connect("mongodb://" + user + ":" + password + "@127.0.0.1/admin");
@@ -411,6 +437,7 @@ switch() {
     info "Checking once more before anything is stopped"
     check
     show_difference "$SAVED/docker-gecko-compose.yml" "$SAVED/new-version.yml" docker-gecko-compose.yml
+    require_no_other_apps
     confirm "Your own changes must be in $RELEASE_DIR/docker-gecko-compose.yml. This stops Gecko until the data is copied. Continue?"
     add_encryption_key
     info "Pulling the new images"
@@ -470,6 +497,7 @@ then run 'switch' again, which now only starts the services, or 'rollback'"
 }
 
 rollback() {
+    require_no_other_apps
     confirm "This starts the MongoDB version again. What was saved since the switch stays behind in PostgreSQL. Continue?"
     trap explain_unfinished_rollback EXIT
     trap 'exit 130' HUP INT TERM
