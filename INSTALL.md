@@ -14,6 +14,7 @@ The script asks for a Docker Hub access token (the Gecko images are private) and
 passwords. Each password must:
 - Be at least 12 characters
 - Contain uppercase, lowercase, numbers, and special characters
+- For the first one, `SERVICE_PASSWORD`: use only letters, digits and `- _ . ~ !`
 - Be confirmed by entering twice
 
 Installation takes ~10-15 minutes.
@@ -99,6 +100,9 @@ Hosted files:
 │   ├── log-retention.xml              # ClickHouse log TTL (1 day)
 │   ├── otel-collector-config.yml      # OTEL routing config
 │   ├── nginx.conf                     # nginx-lb UDP load balancer config (syslog 514)
+│   ├── start-gecko.sh                 # Starts Gecko in the right order
+│   ├── postgres/
+│   │   └── backup.sh                  # Daily PostgreSQL backup, and restore
 │   ├── ldap/
 │   │   ├── bootstrap.ldif             # OpenLDAP OUs (hotspot-users, local-users, local-groups); no users
 │   │   ├── render-ldif.sh             # Renders bootstrap.ldif for bootstrap-init.sh (manual, not run by compose)
@@ -110,6 +114,7 @@ Hosted files:
 │       │   └── rest.conf             # REST module proxying auth to hotspotapi
 │       └── sites-enabled/
 │           └── default               # Default virtual server (auth/acct on 1812/1813)
+├── mongo-to-postgres.sh               # Moves an existing install from MongoDB to PostgreSQL
 ├── docker-infra-compose.yml           # Infrastructure services
 └── docker-gecko-compose.yml           # Application services
 ```
@@ -128,6 +133,9 @@ Hosted files:
 │   ├── log-retention.xml
 │   ├── otel-collector-config.yml
 │   ├── nginx.conf
+│   ├── start-gecko.sh
+│   ├── postgres/
+│   │   └── backup.sh
 │   ├── ldap/
 │   │   ├── bootstrap.ldif
 │   │   ├── render-ldif.sh
@@ -252,7 +260,8 @@ Infrastructure and application services run as two separate compose stacks shari
 | kafka-2 | apache/kafka:3.9.1 | 29092, 29093 | 1.0 CPU, 1G |
 | clickhouse | clickhouse:25.1 | 8124, 9001 | 8.0 CPU, 8G |
 | mongodb | mongo:7.0.14 | 27018 | 0.6 CPU, 200M |
-| postgresql | postgres:17.12-alpine3.25 | internal | 2.0 CPU, 2G (HDD variants: 1.0 CPU, 1G), `max_connections=200` |
+| postgresql | postgres:17.12-alpine3.25 | internal | 2.0 CPU, 2G (HDD variants: 1.0 CPU, 1G), `max_connections=300` |
+| postgres-backup | postgres:17.12-alpine3.25 | - | 0.5 CPU, 256M |
 | redis | redis/redis-stack-server:7.4.0-v5 | 6380 | 0.6 CPU, 500M |
 | minio | minio/minio:RELEASE.2025-04-22 | 9002, 9003 | 2.0 CPU, 2G |
 | otelcollector | otel/opentelemetry-collector-contrib:0.126.0 | 4317 | 0.3 CPU, 150M |
@@ -267,7 +276,7 @@ Infrastructure and application services run as two separate compose stacks shari
 | frontend | Web UI (Nginx/HTTPS) | 443, 24678 | 0.3 CPU, 150M |
 | docs | Documentation UI | 3015 | 0.3 CPU, 30M |
 | gatewayapi | YARP API Gateway | internal | 0.2 CPU, 80M |
-| coreapi | Central Config | internal | 0.2 CPU, 80M |
+| coreapi | Central Config | internal | 0.2 CPU, 256M |
 | identityapi | Authentication | internal | 0.2 CPU, 80M |
 | collectorapi | Data Collection | internal | 0.4 CPU, 400M |
 | senderapi | Outbound Data | internal | 0.2 CPU, 80M |
@@ -371,6 +380,7 @@ Infrastructure and application services run as two separate compose stacks shari
 │  • docker compose -f docker-infra-compose.yml pull              │
 │  • docker compose -f docker-infra-compose.yml up -d             │
 │  • Wait for services (timeout: 5 minutes)                       │
+│  • Stop if PostgreSQL is not healthy or refuses the password    │
 └─────────────────────────────────────────────────────────────────┘
                               │
                               ▼
@@ -437,7 +447,8 @@ The installer will prompt for three passwords:
 - At least one uppercase letter (A-Z)
 - At least one lowercase letter (a-z)
 - At least one number (0-9)
-- At least one special character (!@#$%^&*...)
+- At least one special character. `SERVICE_PASSWORD` may contain only `- _ . ~ !` besides letters and digits, because it
+  becomes part of connection strings and URLs; the services stop at start with any other character
 - You will be asked to confirm each password by entering it twice
 
 ### Test with Dry Run
@@ -515,13 +526,15 @@ curl -sSL https://raw.githubusercontent.com/dolusoft/gecko-setup/refs/heads/main
 ```
 
 **Verbose mode** shows detailed debugging information including:
-- .env file contents (passwords and tokens masked)
+- .env file contents
 - Docker Compose configuration validation
 - MongoDB container environment variables
 - Docker container status and details
 - Health check progress with attempt numbers and elapsed time
 - Container status for each service during health checks
 - Container logs if health checks timeout
+
+In `.env`, only values that are known to be harmless are shown.
 
 Use `-v` or `--verbose` when troubleshooting authentication, configuration, or startup issues.
 
@@ -666,6 +679,7 @@ Settings and certificates are read at start only, so every change needs a restar
 | redis | `redis-cli PING` | "PONG" |
 | mongodb | `mongosh --eval "db.adminCommand('ping')"` | ok:1 |
 | postgresql | `pg_isready -h 127.0.0.1 -U gecko -d gecko` | exit 0 |
+| postgres-backup | `sh /backup.sh check` | exit 0 (a backup in the last 26 hours) |
 
 ---
 
@@ -688,17 +702,11 @@ docker compose -f docker-gecko-compose.yml ps
 ### Start Services
 
 ```bash
-cd /opt/gecko
-
-# Start infrastructure first
-docker compose -f docker-infra-compose.yml up -d
-
-# Wait for infrastructure to be ready
-sleep 30
-
-# Start application services
-docker compose -f docker-gecko-compose.yml up -d
+# Infrastructure, then the application services when PostgreSQL is ready, then the database backup
+sh /opt/gecko/config/start-gecko.sh
 ```
+
+When `postgres-backup` cannot start, the script says so and starts Gecko all the same.
 
 ### Stop Services
 
@@ -711,6 +719,9 @@ docker compose -f docker-gecko-compose.yml down
 # Then stop infrastructure
 docker compose -f docker-infra-compose.yml down
 ```
+
+This usually takes seconds. When services do not react, it can take up to 3 minutes for the applications and another
+3 minutes for the infrastructure. Do not shorten it with `-t`: the services save the final state of their tasks while they stop.
 
 ### Restart Services
 
@@ -751,50 +762,84 @@ docker compose -f docker-gecko-compose.yml pull
 docker compose -f docker-gecko-compose.yml up -d
 ```
 
-### Upgrading an Install Made Before PostgreSQL
+### Moving an Install from MongoDB to PostgreSQL
 
-The new compose files add the `postgresql` service and pass `DATA_ENCRYPTION_KEY` to the backend
-services. MongoDB is unchanged. An existing `.env` has no key, and every command on
-`docker-gecko-compose.yml` stops until it does.
+The backend images with the `-pg` tag keep their data in PostgreSQL. They do not read MongoDB, so on an
+existing install the data has to be copied while the services are stopped. `mongo-to-postgres.sh` does this.
+Do not only copy the new `docker-gecko-compose.yml` and start it: Gecko would come up with an empty database.
 
-```bash
-cd /opt/gecko
-ansible-vault decrypt .env   # only if .env is encrypted
+Needed first:
 
-# 1. Add the key once. Do not run this again: a second key makes stored secrets unreadable.
-if ! grep -q '^DATA_ENCRYPTION_KEY=.*[A-Za-z0-9]' .env; then
-    sed -i '/^DATA_ENCRYPTION_KEY=/d' .env
-    printf '\nDATA_ENCRYPTION_KEY="%s"\n' "$(head -c 32 /dev/urandom | base64)" >> .env
-fi
+- **The last MongoDB version of every service.** Update with the old compose files, let all services start,
+  and check in the panel that everything works. A service that is behind stops the transfer.
+- **The transfer tool** that belongs to the release, in `mongo-to-postgres/` next to the script. Its
+  `appsettings.json` must list the last MongoDB version of every service in `RequiredSourceVersions`.
+- **Free disk space** for a compressed MongoDB dump in `/opt/gecko` and for the PostgreSQL data.
+- **The same `SHARED_PASSWORD`** before and after. Stored secrets are read with it.
+- **A `SERVICE_PASSWORD` of letters, digits and `- _ . ~ !` only.** With any other character `prepare` and `check` stop
+  before they change anything: see [Changing SERVICE_PASSWORD](#changing-service_password).
+- **Your own changes** to the compose files and `config/otel-collector-config.yml` made in the copy of this repository
+  too: other ports, limits, volumes. The script uses the files of the copy, shows what differs from the installed ones and
+  asks before it continues. Changed published ports are listed again, and with `-y` the script stops at them.
+  The image tags need no change: an install on `staging` or `latest` gets `staging-pg` or `latest-pg`.
 
-# 2. Copy the new docker-infra-compose.yml and docker-gecko-compose.yml here.
-#    With docker-infra-compose-mounted.yml only: mkdir -p /mnt/hdd/postgres-data
-
-# 3. Start PostgreSQL and wait until it is healthy
-docker compose -f docker-infra-compose.yml up -d postgresql
-docker compose -f docker-infra-compose.yml ps postgresql
-
-# 4. Update the backend services together and give them the key
-docker compose -f docker-gecko-compose.yml pull
-docker compose -f docker-gecko-compose.yml up -d
-```
-
-Then store a copy of the key apart from the database backup and encrypt `.env` again.
-
-The updater recreates a container with the environment it already has, so an update from the panel
-does not add the key. Without it the services still start: they encrypt with `SHARED_PASSWORD` and log a
-warning. Give the key to all services together, as step 4 does: a service without it cannot read what
-the others encrypt with it.
-
-After step 4 there is no simple way back: versions older than the key cannot read the secrets saved
-with it. Take a database backup before step 4.
-
-PostgreSQL takes its password from `SERVICE_PASSWORD` only on its first start. If you change
-`SERVICE_PASSWORD` later, change it in the database too:
+Put a copy of this repository in another directory than `/opt/gecko` and run there, as root:
 
 ```bash
-docker exec -it postgresql psql -U gecko -d gecko -c '\password gecko'
+ansible-vault decrypt /opt/gecko/.env   # only if .env is encrypted
+
+# Adds PostgreSQL and starts it. Gecko keeps running; only the telemetry collector restarts.
+# HDD variants: --infra-file docker-infra-hdd-compose.yml or docker-infra-compose-mounted.yml
+sh mongo-to-postgres.sh prepare
+
+# Looks for everything that would stop the transfer. Gecko keeps running; repeat until it finds nothing.
+sh mongo-to-postgres.sh check
+
+# Checks once more, pulls the new images, stops Gecko, dumps MongoDB, copies the data and starts the -pg images.
+sh mongo-to-postgres.sh switch
 ```
+
+`switch` adds `DATA_ENCRYPTION_KEY` to `.env` when it is missing. Store a copy of it apart from the
+database backup, then encrypt `.env` again. Everybody has to sign in again once. Syslog that arrives over
+UDP while Gecko is stopped is lost.
+
+Between `prepare` and `switch`, do not run `docker compose -f docker-infra-compose.yml up -d` without a service name. It
+recreates the containers whose settings are different in the new file, and it starts `postgres-backup`, which then backs up
+a database that is still empty.
+
+With `--enable-systemd`: a start script from an earlier version does not wait for PostgreSQL, and it does not start Gecko when
+`postgres-backup` cannot start. It also gives a stop only 90 s, which can be too short. After `switch`, use
+`ExecStart=/bin/sh /opt/gecko/config/start-gecko.sh`, `TimeoutStartSec=900` and `TimeoutStopSec=450` in
+`/etc/systemd/system/gecko.service`, then run `systemctl daemon-reload`. On Alpine Linux, call the same script in `start()` of
+`/etc/init.d/gecko`.
+
+If the transfer finds a problem, Gecko stays stopped and the script says what to do. The reports, the MongoDB
+dump (it holds secrets) and the old compose files are in `/opt/gecko/before-postgres`.
+
+**When `switch` stops after the copy.** The message "The data is in PostgreSQL, but not every service started" means that
+the copy is complete and only the start failed. The old containers are removed, so a reboot cannot bring the MongoDB version
+back. Look at the logs of the service that is not healthy and correct the cause, then either
+
+- run `switch` again: it does not copy again, it only starts the services and the backup, or
+- run `rollback`.
+
+"The daily database backup is NOT running" means that Gecko runs, but `postgres-backup` could not start, usually because of
+`BACKUP_DIR`. Correct it and run the command from the message; until then there is no backup.
+
+If the host went down during the copy, the MongoDB version starts again after the reboot. Run `switch --recreate-database`.
+
+**Going back:** `sh mongo-to-postgres.sh rollback` starts the old images on MongoDB, which the transfer does not
+change. What was saved in Gecko after the switch stays behind in PostgreSQL. To try again later, use
+`switch --recreate-database`: it saves the PostgreSQL database to `before-postgres`, then empties it.
+
+`rollback` removes `postgres-backup`: it would go on saving the old copy in PostgreSQL. **After a rollback there is no daily
+backup**, because it never included MongoDB. Back MongoDB up yourself, as before the move. The next `switch` starts
+`postgres-backup` again, and so does `docker compose -f docker-infra-compose.yml up -d` without a service name.
+
+Keep MongoDB and `before-postgres` until you are sure that you will not go back.
+
+The updater recreates a container with the environment it already has, so an update from the panel does not add
+`DATA_ENCRYPTION_KEY`. Without it the services still start: they encrypt with `SHARED_PASSWORD` and log a warning.
 
 ### Replacing the Data Encryption Key
 
@@ -815,6 +860,114 @@ are encrypted with the new key; older ones stay readable through the previous ke
 again. There is no command that re-encrypts them all, so keep the previous key. Do not replace the key a
 second time while secrets of the previous one remain: only one previous key is read.
 
+### PostgreSQL Settings
+
+| Setting | Value | Why |
+|---|---|---|
+| `max_connections` | 300 | 18 containers with at most 10 connections each in their pool, and up to about 270 in all while they reconnect after a PostgreSQL restart. 290 connections needed about 560 MB of the 1G limit. Each added instance needs up to 15 more |
+| `shared_buffers` | 128 MB (PostgreSQL's default) | The configuration data is small; larger values made no measurable difference |
+| Memory limit | 2G, HDD variants 1G | |
+| Storage | Docker volume `postgres-data`; `/mnt/hdd/postgres-data` with `docker-infra-compose-mounted.yml` | PostgreSQL works on an HDD, but it waits for the disk at every write. Put it on an SSD when there is one |
+
+PostgreSQL takes its password from `SERVICE_PASSWORD` only on its first start: see below for changing it.
+
+### Changing SERVICE_PASSWORD
+
+MongoDB and PostgreSQL keep the password of their first start, so it has to be changed in them as well as in `.env`. Use at
+least 12 characters: letters, digits and `- _ . ~ !` only.
+
+```bash
+cd /opt/gecko
+ansible-vault decrypt .env   # only if .env is encrypted
+docker compose -f docker-gecko-compose.yml stop
+
+# 1. Asks for the current password, then for the new one
+docker exec -it mongodb mongosh -u default --authenticationDatabase admin admin --eval 'db.changeUserPassword("default", passwordPrompt())'
+# Only if this install has PostgreSQL
+docker exec -it postgresql psql -U gecko -d gecko -c '\password gecko'
+
+# 2. Put the new password in SERVICE_PASSWORD in .env, then recreate the containers with it
+docker compose -f docker-infra-compose.yml up -d
+docker compose -f docker-gecko-compose.yml up -d
+```
+
+Then set the secret key of the `internal-s3-adapter` storage adapter to the new password, because MinIO uses it too.
+
+### Database Backup and Restore
+
+The `postgres-backup` container backs up the PostgreSQL database every day and reads each backup back to check
+it. When the host was off at that time, it catches up. Settings in `.env`, applied with
+`docker compose -f docker-infra-compose.yml up -d postgres-backup`:
+
+| Variable | Default | |
+|---|---|---|
+| `BACKUP_DIR` | `/var/backups/gecko-postgres` | Directory on the host |
+| `BACKUP_TIME` | `02:30` | UTC |
+| `BACKUP_KEEP_DAYS` | `14` | Older backups are deleted after a new one succeeded. The newest 14 always stay, however old they are |
+
+```bash
+docker exec postgres-backup sh /backup.sh now    # back up at once, for example before an update
+docker exec postgres-backup sh /backup.sh list
+```
+
+**Copy to another machine.** The backups are on the same host as the database, so copy `BACKUP_DIR` elsewhere
+regularly. They contain personal data and password hashes: protect them like the database. Keep
+`DATA_ENCRYPTION_KEY`, `DATA_ENCRYPTION_KEY_PREVIOUS` (if set) and `SHARED_PASSWORD` too, but in another place. Without
+them the stored secrets in a backup cannot be read. ClickHouse and MinIO are not in this backup.
+
+**When a backup fails** it is tried again every 15 minutes, and
+
+- `docker logs postgres-backup` has a line with `ERROR` and the reason;
+- the same error goes to Gecko's own logs, as service `gecko.postgres-backup` with level `Error`. The alert rule
+  `gecko-postgres-backup-failed` finds it, but nobody gets a message until you add the rule to a policy with a channel
+  and recipients. It does not notice a `postgres-backup` container that is stopped;
+- after 26 hours without a good backup the container is `unhealthy`, and the rule finds this too, at most once an hour.
+  Watch this from outside Gecko as well, because Gecko cannot send alerts while its own database is down:
+
+```bash
+docker inspect -f '{{.State.Health.Status}}' postgres-backup   # healthy
+```
+
+**Restore.** The services must be stopped; the script refuses while something uses the database. It restores next
+to the current database and swaps the two at the end, so a restore that fails changes nothing.
+
+```bash
+cd /opt/gecko
+ansible-vault decrypt .env   # only if .env is encrypted; docker compose cannot read it otherwise
+docker compose -f docker-gecko-compose.yml stop
+docker exec postgres-backup sh /backup.sh restore gecko-20260101T023000Z.dump
+docker compose -f docker-gecko-compose.yml up -d
+ansible-vault encrypt .env   # only if it was encrypted
+
+# The replaced database is kept. Delete it when everything works; the next restore needs that.
+docker exec postgres-backup dropdb gecko_before_restore
+```
+
+**Restore on an empty server.** You need the backup file, the old `SERVICE_PASSWORD`, `SHARED_PASSWORD` and
+`DATA_ENCRYPTION_KEY`, and the same or a newer Gecko version than the one the backup is from.
+
+1. Install Gecko with the old values. The installer asks for the two passwords but **not for the key**: without it, it
+   generates a new one. As root:
+
+   ```bash
+   read -r DATA_ENCRYPTION_KEY   # paste the old key
+   export DATA_ENCRYPTION_KEY
+   curl -sSL https://raw.githubusercontent.com/dolusoft/gecko-setup/refs/heads/main/gecko-setup.sh | sh
+   ```
+
+2. If the old `.env` had a `DATA_ENCRYPTION_KEY_PREVIOUS`, put it in the new one (decrypt it first).
+3. Copy the backup file into `BACKUP_DIR`. Its owner and mode do not matter.
+4. Restore it as above. The tables that the new install has already created are replaced. Give the name of the file you
+   copied: `list` also shows the new server's own backups, and the first of them is an empty database.
+
+Users, settings and data sources are then those of the old server. The logs in ClickHouse and the files in MinIO are not
+in the backup.
+
+If `coreapi` keeps restarting after the restore, look at `docker logs coreapi`. "The stored value cannot be decrypted: it
+was saved with the data encryption key ..." means a wrong `DATA_ENCRYPTION_KEY`; "Failed to load certificate" with "pad
+block corrupted" means a wrong `SHARED_PASSWORD`. Correct it in `.env` and run
+`docker compose -f docker-gecko-compose.yml up -d`; the restore does not have to be repeated.
+
 ### Changing the PostgreSQL Image
 
 The image is pinned because its ICU library defines the order of the case-insensitive indexes.
@@ -825,7 +978,7 @@ docker exec postgresql psql -U gecko -d gecko -c 'REINDEX DATABASE gecko'
 docker exec postgresql psql -U gecko -d gecko -c 'ALTER COLLATION public.case_insensitive REFRESH VERSION'
 ```
 
-A new major version (18) also needs a dump and restore.
+Change the image of `postgres-backup` together with it. A new major version (18) also needs a dump and restore.
 
 ### Upgrading an Install Made Before MinIO Used SERVICE_PASSWORD
 
@@ -922,6 +1075,11 @@ curl -sSL https://raw.githubusercontent.com/dolusoft/gecko-setup/refs/heads/main
 - The uninstall works from any directory - it automatically changes to the installation directory before stopping services
 - If .env is encrypted, you MUST enter the correct vault password to decrypt it
 - Without decrypting .env, containers cannot be stopped properly (environment variables won't match)
+- The PostgreSQL backups in `BACKUP_DIR` (`/var/backups/gecko-postgres`) are not removed
+- A later install stops when it finds a kept MongoDB volume (`gecko_objectdata`) whose data is not in PostgreSQL: there is no
+  PostgreSQL volume, or the install was never switched, or it was rolled back. It would start empty or with old data. To keep
+  the data, install the earlier version again and [move it](#moving-an-install-from-mongodb-to-postgresql); to start
+  empty, delete the volumes that the message names
 
 ---
 
@@ -975,7 +1133,7 @@ Ensure your password meets all requirements:
 - At least one uppercase letter (A-Z)
 - At least one lowercase letter (a-z)
 - At least one number (0-9)
-- At least one special character (e.g., !@#$%^&*)
+- At least one special character; in `SERVICE_PASSWORD` only `- _ . ~ !` are allowed
 
 ### Services not starting
 
