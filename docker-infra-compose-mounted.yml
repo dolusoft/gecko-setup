@@ -341,6 +341,44 @@ services:
           memory: '100M'
 
   # ---------------------------------------------------------------------------
+  # POSTGRESQL
+  # ---------------------------------------------------------------------------
+  postgresql:
+    # Pinned down to the Alpine release: a different ICU version changes the sort order
+    # of the case-insensitive indexes, so an image upgrade needs a REINDEX (INSTALL.md).
+    image: postgres:17.12-alpine3.25
+    container_name: postgresql
+    hostname: postgresql
+    restart: always
+    networks:
+      - internal_network
+    # No host port: only the backend services connect, over internal_network.
+    environment:
+      # Read only when the volume is empty; changing them later does not change the database.
+      - POSTGRES_DB=gecko
+      - POSTGRES_USER=gecko
+      - POSTGRES_PASSWORD=${SERVICE_PASSWORD}
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    # About 20 services with a pool of 10 connections each; the default of 100 is not enough.
+    command: postgres -c max_connections=200
+    healthcheck:
+      # Over TCP: the temporary server of the first start listens only on the unix socket.
+      test: [ "CMD", "pg_isready", "-h", "127.0.0.1", "-U", "gecko", "-d", "gecko" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          cpus: '1.0'
+          memory: '1G'
+        reservations:
+          cpus: '0.3'
+          memory: '256M'
+
+  # ---------------------------------------------------------------------------
   # REDIS
   # ---------------------------------------------------------------------------
   redis:
@@ -673,6 +711,13 @@ volumes:
       type: none
       o: bind
       device: /mnt/hdd/objectdata
+
+  postgres-data:
+    driver: local
+    driver_opts:
+      type: none
+      o: bind
+      device: /mnt/hdd/postgres-data
 
   minio_data1:
     driver: local

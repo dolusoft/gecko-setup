@@ -24,6 +24,7 @@ SKIP_ENCRYPTION=0
 SERVICE_PASSWORD="${SERVICE_PASSWORD:-}"
 SHARED_PASSWORD="${SHARED_PASSWORD:-}"
 VAULT_PASSWORD="${VAULT_PASSWORD:-}"
+DATA_ENCRYPTION_KEY="${DATA_ENCRYPTION_KEY:-}"
 DOCKERHUB_USERNAME="${DOCKERHUB_USERNAME:-dolusoftcomp}"
 DOCKERHUB_TOKEN="${DOCKERHUB_TOKEN:-}"
 KAFKA_EXTERNAL_HOST="${KAFKA_EXTERNAL_HOST:-}"
@@ -446,7 +447,7 @@ Gecko Platform Installation Script v${VERSION}
 Usage: curl -sSL ${BASE_URL}/gecko-setup.sh | sudo sh -s -- [OPTIONS]
 
 Options:
-  --service-password PW     Database and MinIO password (MongoDB, ClickHouse, Redis, MinIO)
+  --service-password PW     Database and MinIO password (MongoDB, PostgreSQL, ClickHouse, Redis, MinIO)
   --shared-password PW      Cryptography and inter-service authentication
   --vault-password PW       Ansible vault password (for encrypting .env)
   --dockerhub-username U    Docker Hub user for the private Gecko images
@@ -472,6 +473,9 @@ Secrets can be given as environment variables instead of options, so they do not
 show up in the process list or shell history: SERVICE_PASSWORD, SHARED_PASSWORD,
 VAULT_PASSWORD, DOCKERHUB_USERNAME, DOCKERHUB_TOKEN, KAFKA_EXTERNAL_HOST. Run as
 root (or use sudo -E) so they are kept.
+
+DATA_ENCRYPTION_KEY (environment variable only) is generated when it is not given
+and .env has none yet. Give it to reinstall over data encrypted with an earlier key.
 
 Examples:
   # Standard installation (prompts for passwords and the Docker Hub token)
@@ -1010,6 +1014,68 @@ resolve_dockerhub_credentials() {
     esac
 }
 
+# Value of a variable in an existing .env, without the quotes around it
+stored_env_value() {
+    sed -n "s/^$1=//p" "$INSTALL_DIR/.env" | tail -n 1 | tr -d "\"'"
+}
+
+# "export DATA_ENCRYPTION_KEY=..." or spaces around "=" are not read above. Generating a new key then would
+# make the stored secrets unreadable, so stop.
+require_readable_data_key() {
+    if [ -z "$2" ] && grep -Eq "^[[:space:]]*(export[[:space:]]+)?$1[[:space:]]*=[[:space:]]*[\"']?[A-Za-z0-9+/]" "$INSTALL_DIR/.env"; then
+        log_error "$1 in $INSTALL_DIR/.env cannot be read; write it as $1=\"<key>\", without spaces or 'export'"
+        exit 1
+    fi
+}
+
+# A backend service stops on a malformed key. 32 bytes in Base64 are always 43 characters and one '='.
+require_valid_data_key() {
+    if ! printf '%s\n' "$2" | grep -Eq '^[A-Za-z0-9+/]{43}=$'; then
+        log_error "$1 must be 32 bytes in Base64"
+        exit 1
+    fi
+}
+
+# DATA_ENCRYPTION_KEY encrypts the secrets stored in the database; with another key they
+# cannot be read. An existing .env therefore keeps its keys: this script rewrites the file.
+resolve_data_encryption_key() {
+    _env_file="$INSTALL_DIR/.env"
+    _stored_key=""
+    DATA_ENCRYPTION_KEY_PREVIOUS=""
+    if [ -f "$_env_file" ]; then
+        if head -n 1 "$_env_file" | grep -q '^\$ANSIBLE_VAULT'; then
+            log_error "$_env_file is encrypted, so its DATA_ENCRYPTION_KEY cannot be kept"
+            log_error "Run 'ansible-vault decrypt $_env_file' first"
+            exit 1
+        fi
+        _stored_key=$(stored_env_value DATA_ENCRYPTION_KEY)
+        DATA_ENCRYPTION_KEY_PREVIOUS=$(stored_env_value DATA_ENCRYPTION_KEY_PREVIOUS)
+        require_readable_data_key DATA_ENCRYPTION_KEY "$_stored_key"
+        require_readable_data_key DATA_ENCRYPTION_KEY_PREVIOUS "$DATA_ENCRYPTION_KEY_PREVIOUS"
+    fi
+
+    if [ -n "$_stored_key" ] && [ -n "$DATA_ENCRYPTION_KEY" ] && [ "$DATA_ENCRYPTION_KEY" != "$_stored_key" ]; then
+        log_error "The given DATA_ENCRYPTION_KEY differs from the one in $_env_file, which the stored secrets need"
+        log_error "To keep the stored key, run again without DATA_ENCRYPTION_KEY"
+        log_error "To replace it, edit $_env_file: move the stored key to DATA_ENCRYPTION_KEY_PREVIOUS, set the new"
+        log_error "DATA_ENCRYPTION_KEY, then run 'docker compose -f docker-gecko-compose.yml up -d' (see INSTALL.md)"
+        exit 1
+    fi
+
+    if [ -z "$DATA_ENCRYPTION_KEY" ]; then
+        DATA_ENCRYPTION_KEY="$_stored_key"
+    fi
+    if [ -z "$DATA_ENCRYPTION_KEY" ]; then
+        DATA_ENCRYPTION_KEY=$(head -c 32 /dev/urandom | base64)
+        log_info "Generated DATA_ENCRYPTION_KEY"
+    fi
+
+    require_valid_data_key DATA_ENCRYPTION_KEY "$DATA_ENCRYPTION_KEY"
+    if [ -n "$DATA_ENCRYPTION_KEY_PREVIOUS" ]; then
+        require_valid_data_key DATA_ENCRYPTION_KEY_PREVIOUS "$DATA_ENCRYPTION_KEY_PREVIOUS"
+    fi
+}
+
 # Print this host's primary IPv4 address (source address of the default route).
 # Prints nothing if it cannot be determined.
 detect_host_ip() {
@@ -1072,6 +1138,7 @@ configure_environment() {
         printf "${BOLD}Password 1 of 3: SERVICE PASSWORD${NC}\n"
         printf "This password will be used for database authentication:\n"
         printf "  - MongoDB\n"
+        printf "  - PostgreSQL\n"
         printf "  - ClickHouse\n"
         printf "  - Redis\n"
         printf "\n"
@@ -1098,6 +1165,7 @@ configure_environment() {
 
     resolve_dockerhub_credentials
     resolve_kafka_external_host
+    resolve_data_encryption_key
 
     # Create .env file
     log_info "Creating environment configuration..."
@@ -1122,6 +1190,8 @@ EOF
         printf '# Docker Hub credentials (private Gecko images; ManagerApi and Updater use them too)\nDOCKERHUB_USERNAME="%s"\nDOCKERHUB_TOKEN="%s"\n\n' "$DOCKERHUB_USERNAME" "$_hub_token" >> "$INSTALL_DIR/.env"
         printf '# Database and MinIO Authentication\nSERVICE_PASSWORD="%s"\n\n' "$_svc_pw" >> "$INSTALL_DIR/.env"
         printf '# Cryptography and Inter-service Authentication\nSHARED_PASSWORD="%s"\n\n' "$_shared_pw" >> "$INSTALL_DIR/.env"
+        printf '# Encrypts the secrets stored in the database: keep a copy apart from the database backup; to replace it, see INSTALL.md\nDATA_ENCRYPTION_KEY="%s"\n' "$DATA_ENCRYPTION_KEY" >> "$INSTALL_DIR/.env"
+        printf '# The replaced key, only for reading older secrets\nDATA_ENCRYPTION_KEY_PREVIOUS="%s"\n\n' "$DATA_ENCRYPTION_KEY_PREVIOUS" >> "$INSTALL_DIR/.env"
         printf '# Address Kafka advertises on its EXTERNAL listener (this host)\nKAFKA_EXTERNAL_HOST=%s\n' "$KAFKA_EXTERNAL_HOST" >> "$INSTALL_DIR/.env"
         chmod 600 "$INSTALL_DIR/.env"
 
@@ -1130,7 +1200,7 @@ EOF
             log_verbose ".env file created at $INSTALL_DIR/.env"
             log_verbose ".env file permissions: $(ls -l "$INSTALL_DIR/.env" | awk '{print $1, $3, $4}')"
             log_verbose ".env file contents (secrets masked):"
-            sed -E 's/^([A-Z_]*(PASSWORD|TOKEN|SECRET)[A-Z_]*)=.*/\1="***MASKED***"/' "$INSTALL_DIR/.env" | while IFS= read -r line; do
+            sed -E 's/^([A-Z_]*(PASSWORD|TOKEN|SECRET|KEY)[A-Z_]*)=.*/\1="***MASKED***"/' "$INSTALL_DIR/.env" | while IFS= read -r line; do
                 log_verbose "  $line"
             done
         fi
@@ -1261,7 +1331,7 @@ start_infrastructure() {
 
             # Show container status
             log_verbose "  Container status:"
-            docker compose -f docker-infra-compose.yml ps --format "table {{.Service}}\t{{.Status}}" | grep -E "(Service|kafka-1|mongodb|clickhouse|redis)" | while IFS= read -r line; do
+            docker compose -f docker-infra-compose.yml ps --format "table {{.Service}}\t{{.Status}}" | grep -E "(Service|kafka-1|mongodb|postgresql|clickhouse|redis)" | while IFS= read -r line; do
                 log_verbose "    $line"
             done
         fi
@@ -1538,6 +1608,9 @@ post_install() {
     printf "Installation directory: $INSTALL_DIR\n"
     printf "Log file: $LOG_FILE\n"
     printf "\n"
+    printf "${YELLOW}IMPORTANT:${NC} back up DATA_ENCRYPTION_KEY from $INSTALL_DIR/.env, apart from the database backup.\n"
+    printf "Without it the secrets stored in the database cannot be read.\n"
+    printf "\n"
     printf "${BOLD}Access URLs:${NC}\n"
     printf "  Web UI (HTTPS):    https://$(hostname):443\n"
 
@@ -1638,12 +1711,13 @@ uninstall_gecko() {
     if [ "$NON_INTERACTIVE" -eq 0 ]; then
         if prompt_continue "Remove Docker volumes? (WARNING: This will delete all data)"; then
             log_info "Removing Docker volumes..."
-            docker volume ls -q | grep -E 'gecko|mongo|clickhouse|kafka|redis|minio' | xargs -r docker volume rm 2>/dev/null || true
+            docker volume ls -q | grep -E 'gecko|mongo|postgres-data|clickhouse|kafka|redis|minio' | xargs -r docker volume rm 2>/dev/null || true
             log_success "Volumes removed"
         fi
     fi
 
     # Remove installation directory
+    log_warning "$INSTALL_DIR/.env holds DATA_ENCRYPTION_KEY. Without a copy, secrets in volumes you kept cannot be read."
     if [ "$NON_INTERACTIVE" -eq 0 ]; then
         if prompt_continue "Remove installation directory $INSTALL_DIR"; then
             log_info "Removing installation directory..."
