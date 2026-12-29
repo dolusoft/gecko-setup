@@ -644,7 +644,8 @@ services:
   # OPENLDAP
   # ---------------------------------------------------------------------------
   openldap:
-    image: osixia/openldap:latest
+    # Pinned: "latest" since 2026-11 listens on 3890 and 6360, and nothing reaches it on 389 and 636.
+    image: osixia/openldap@sha256:3f68751292b43564a2586fc29fb7337573e2dad692b92d4e78e49ad5c22e567b
     container_name: hotspot-openldap
     hostname: hotspot-openldap.gecko.local
     ports:
