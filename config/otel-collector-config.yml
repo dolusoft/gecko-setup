@@ -20,6 +20,11 @@ connectors:
     - context: resource
       condition: attributes["log.type"] == "alert_log"
       pipelines: [ logs/filter-alert ]
+    # A failed database backup. AlertApi's rule reads it from the audit topic, because a busy otel-logs can lose messages.
+    # Not to logs/audit: otel_audits is only for audit records.
+    - context: resource
+      condition: attributes["service.name"] == "gecko.postgres-backup"
+      pipelines: [ logs/log, logs/kafka-audit ]
     - context: resource
       condition: attributes["log.type"] == "log"
       pipelines: [ logs/log, logs/kafka-log ]

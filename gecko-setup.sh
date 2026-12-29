@@ -161,6 +161,14 @@ validate_password() {
     return 0
 }
 
+# The backend services stop at start when SERVICE_PASSWORD has any other character: it is part of connection strings and URLs.
+validate_service_password() {
+    if printf '%s' "$1" | LC_ALL=C grep -q '[^A-Za-z0-9._~!-]'; then
+        printf "${RED}[ERROR]${NC} SERVICE_PASSWORD may contain only letters, digits and - _ . ~ !\n"
+        return 1
+    fi
+}
+
 prompt_password() {
     prompt="$1"
     var_name="$2"
@@ -179,6 +187,10 @@ prompt_password() {
 
         # Validate password strength
         if ! validate_password "$password"; then
+            printf "\n"
+            continue
+        fi
+        if [ "$var_name" = SERVICE_PASSWORD ] && ! validate_service_password "$password"; then
             printf "\n"
             continue
         fi
@@ -589,6 +601,15 @@ check_prerequisites() {
     fi
     log_success "Running with appropriate privileges"
 
+    # The new compose files would start Gecko with an empty PostgreSQL database. Only the backend images tell the
+    # two apart: an infrastructure file with PostgreSQL also exists in installs whose services still use MongoDB.
+    if [ -f "$INSTALL_DIR/docker-gecko-compose.yml" ] &&
+        ! uses_postgres_images; then
+        log_error "The install in $INSTALL_DIR keeps its data in MongoDB. Move it with mongo-to-postgres.sh first,"
+        log_error "see 'Moving an Install from MongoDB to PostgreSQL' in INSTALL.md"
+        exit 1
+    fi
+
     # Detect OS
     detect_os
     log_success "Detected OS: $OS_NAME"
@@ -858,6 +879,49 @@ install_dependencies() {
         ANSIBLE_AVAILABLE=1
         log_success "Ansible is already installed"
     fi
+}
+
+# Set in the PostgreSQL volume when its data is what Gecko uses: by an install that began with PostgreSQL, and by
+# mongo-to-postgres.sh, which also takes it away on a rollback.
+IN_USE_MARK=gecko-uses-this-database
+
+uses_postgres_images() {
+    [ -f "$INSTALL_DIR/docker-gecko-compose.yml" ] &&
+        grep -Eq '^[[:space:]]*image:.*/coreapi:[^[:space:]]*-pg' "$INSTALL_DIR/docker-gecko-compose.yml"
+}
+
+# An uninstall can keep the volumes. After Docker is installed, because it lists them.
+require_no_mongodb_data() {
+    if ! command -v docker >/dev/null; then
+        return
+    fi
+    _volumes=$(docker volume ls -q)
+    for _mongodb_volume in $(printf '%s\n' "$_volumes" | grep '_objectdata$'); do
+        _postgres_volume="${_mongodb_volume%_objectdata}_postgres-data"
+        if ! printf '%s\n' "$_volumes" | grep -qxF "$_postgres_volume"; then
+            log_error "The Docker volume $_mongodb_volume has MongoDB data of an earlier install. This version would start without it"
+            log_error "To keep the data: install the earlier version again and move it, see 'Moving an Install from MongoDB to"
+            log_error "PostgreSQL' in INSTALL.md. To start empty: docker volume rm $_mongodb_volume"
+            exit 1
+        fi
+
+        # The compose files also create a MongoDB volume for an install that began with PostgreSQL. When its first
+        # installation stopped halfway, there is no mark yet, but the new files are there.
+        if ! is_marked_in_use "$_postgres_volume" &&
+            { ! uses_postgres_images || [ -d "$INSTALL_DIR/before-postgres" ]; }; then
+            log_error "The Docker volumes $_mongodb_volume and $_postgres_volume are from an install that still used MongoDB,"
+            log_error "or went back to it. This version would start with an empty or old PostgreSQL database"
+            log_error "To keep the data: install the earlier version again and move it, see 'Moving an Install from MongoDB to"
+            log_error "PostgreSQL' in INSTALL.md. To start empty: docker volume rm $_mongodb_volume $_postgres_volume"
+            exit 1
+        fi
+    done
+}
+
+# A volume with a device setting (the mounted HDD variant) is only mounted while a container uses it.
+is_marked_in_use() {
+    _path=$(docker volume inspect -f '{{with .Options.device}}{{.}}{{else}}{{.Mountpoint}}{{end}}' "$1")
+    [ -f "$_path/$IN_USE_MARK" ]
 }
 
 # ============================================================================
@@ -1158,6 +1222,11 @@ configure_environment() {
 
     # Passwords given as options or environment variables get the same checks as prompted ones.
     require_valid_password "SERVICE_PASSWORD" "$SERVICE_PASSWORD"
+    if ! validate_service_password "$SERVICE_PASSWORD"; then
+        log_error "For a new install choose another password. If this install already uses it, change it first:"
+        log_error "see 'Changing SERVICE_PASSWORD' in INSTALL.md"
+        exit 1
+    fi
     require_valid_password "SHARED_PASSWORD" "$SHARED_PASSWORD"
     if [ -n "$VAULT_PASSWORD" ]; then
         require_valid_password "VAULT_PASSWORD" "$VAULT_PASSWORD"
@@ -1178,29 +1247,45 @@ configure_environment() {
         _shared_pw=$(printf '%s' "$SHARED_PASSWORD" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g')
         _hub_token=$(printf '%s' "$DOCKERHUB_TOKEN" | sed 's/\\/\\\\/g; s/"/\\"/g; s/\$/\\$/g')
 
+        # Settings that were added by hand (BACKUP_DIR, RADIUS_REST_SECRET, ...) stay
+        _other_settings=""
+        if [ -f "$INSTALL_DIR/.env" ]; then
+            _other_settings=$(sed -En '/^[[:space:]]*(export[[:space:]]+)?(DOCKERHUB_USERNAME|DOCKERHUB_TOKEN|SERVICE_PASSWORD|SHARED_PASSWORD|DATA_ENCRYPTION_KEY|DATA_ENCRYPTION_KEY_PREVIOUS|KAFKA_EXTERNAL_HOST)[[:space:]]*=/d
+                /^[[:space:]]*(export[[:space:]]+)?[A-Za-z_][A-Za-z0-9_]*[[:space:]]*=/p' "$INSTALL_DIR/.env")
+        fi
+
+        # Replaces .env only when it is complete: an interruption must not lose DATA_ENCRYPTION_KEY
+        _new_env="$INSTALL_DIR/.env.new"
+        rm -f "$_new_env"
+        (umask 077 && : > "$_new_env")
+
         # Write static header with a quoted heredoc (<<'EOF') so no shell expansion occurs
-        cat > "$INSTALL_DIR/.env" <<'EOF'
+        cat > "$_new_env" <<'EOF'
 # Gecko Platform Environment Configuration
 EOF
 
         # Append the generated date separately (the only line that needs expansion)
-        printf '# Generated on %s\n\n' "$(date)" >> "$INSTALL_DIR/.env"
+        printf '# Generated on %s\n\n' "$(date)" >> "$_new_env"
 
         # Append passwords via printf — values are already escaped, no heredoc expansion risk
-        printf '# Docker Hub credentials (private Gecko images; ManagerApi and Updater use them too)\nDOCKERHUB_USERNAME="%s"\nDOCKERHUB_TOKEN="%s"\n\n' "$DOCKERHUB_USERNAME" "$_hub_token" >> "$INSTALL_DIR/.env"
-        printf '# Database and MinIO Authentication\nSERVICE_PASSWORD="%s"\n\n' "$_svc_pw" >> "$INSTALL_DIR/.env"
-        printf '# Cryptography and Inter-service Authentication\nSHARED_PASSWORD="%s"\n\n' "$_shared_pw" >> "$INSTALL_DIR/.env"
-        printf '# Encrypts the secrets stored in the database: keep a copy apart from the database backup; to replace it, see INSTALL.md\nDATA_ENCRYPTION_KEY="%s"\n' "$DATA_ENCRYPTION_KEY" >> "$INSTALL_DIR/.env"
-        printf '# The replaced key, only for reading older secrets\nDATA_ENCRYPTION_KEY_PREVIOUS="%s"\n\n' "$DATA_ENCRYPTION_KEY_PREVIOUS" >> "$INSTALL_DIR/.env"
-        printf '# Address Kafka advertises on its EXTERNAL listener (this host)\nKAFKA_EXTERNAL_HOST=%s\n' "$KAFKA_EXTERNAL_HOST" >> "$INSTALL_DIR/.env"
-        chmod 600 "$INSTALL_DIR/.env"
+        printf '# Docker Hub credentials (private Gecko images; ManagerApi and Updater use them too)\nDOCKERHUB_USERNAME="%s"\nDOCKERHUB_TOKEN="%s"\n\n' "$DOCKERHUB_USERNAME" "$_hub_token" >> "$_new_env"
+        printf '# Database and MinIO Authentication\nSERVICE_PASSWORD="%s"\n\n' "$_svc_pw" >> "$_new_env"
+        printf '# Cryptography and Inter-service Authentication\nSHARED_PASSWORD="%s"\n\n' "$_shared_pw" >> "$_new_env"
+        printf '# Encrypts the secrets stored in the database: keep a copy apart from the database backup; to replace it, see INSTALL.md\nDATA_ENCRYPTION_KEY="%s"\n' "$DATA_ENCRYPTION_KEY" >> "$_new_env"
+        printf '# The replaced key, only for reading older secrets\nDATA_ENCRYPTION_KEY_PREVIOUS="%s"\n\n' "$DATA_ENCRYPTION_KEY_PREVIOUS" >> "$_new_env"
+        printf '# Address Kafka advertises on its EXTERNAL listener (this host)\nKAFKA_EXTERNAL_HOST=%s\n' "$KAFKA_EXTERNAL_HOST" >> "$_new_env"
+        if [ -n "$_other_settings" ]; then
+            printf '\n# From the earlier .env\n%s\n' "$_other_settings" >> "$_new_env"
+        fi
+        mv "$_new_env" "$INSTALL_DIR/.env"
 
         # Verbose: Show .env file contents with masked passwords
         if [ "$VERBOSE" -eq 1 ]; then
             log_verbose ".env file created at $INSTALL_DIR/.env"
             log_verbose ".env file permissions: $(ls -l "$INSTALL_DIR/.env" | awk '{print $1, $3, $4}')"
-            log_verbose ".env file contents (secrets masked):"
-            sed -E 's/^([A-Z_]*(PASSWORD|TOKEN|SECRET|KEY)[A-Z_]*)=.*/\1="***MASKED***"/' "$INSTALL_DIR/.env" | while IFS= read -r line; do
+            log_verbose ".env file contents (only values known to be harmless are shown):"
+            sed -En '/^(DOCKERHUB_USERNAME|KAFKA_EXTERNAL_HOST|ADMIN_BIND_ADDRESS|OTEL_ENDPOINT|BACKUP_DIR|BACKUP_TIME|BACKUP_KEEP_DAYS)=/{p;d;}
+                s/^([^#=]*)=.*/\1=***MASKED***/p' "$INSTALL_DIR/.env" | while IFS= read -r line; do
                 log_verbose "  $line"
             done
         fi
@@ -1294,9 +1379,10 @@ start_infrastructure() {
     # Start services
     log_info "Starting infrastructure services..."
     log_verbose "Current working directory: $(pwd)"
-    log_verbose "Running: docker compose -f docker-infra-compose.yml up -d"
+    log_verbose "Running: docker compose -f docker-infra-compose.yml up -d, without postgres-backup"
 
-    if ! docker compose -f docker-infra-compose.yml up -d; then
+    if ! docker compose -f docker-infra-compose.yml config --services | grep -vx postgres-backup |
+        xargs docker compose -f docker-infra-compose.yml up -d; then
         log_error "Failed to start infrastructure services"
         exit 1
     fi
@@ -1369,7 +1455,36 @@ start_infrastructure() {
         fi
     fi
 
+    wait_for_postgresql
+    docker compose -f docker-infra-compose.yml exec -T --user postgres postgresql touch "/var/lib/postgresql/data/$IN_USE_MARK"
+
+    # Separately: when it cannot start (BACKUP_DIR), the install goes on.
+    if ! docker compose -f docker-infra-compose.yml up -d --no-deps postgres-backup; then
+        log_warning "The daily database backup is NOT running. Check BACKUP_DIR in $INSTALL_DIR/.env, then run:"
+        log_warning "docker compose -f $INSTALL_DIR/docker-infra-compose.yml up -d postgres-backup"
+    fi
+
     log_success "Infrastructure services started"
+}
+
+# The application services are in another compose file, so depends_on cannot make them wait for it.
+wait_for_postgresql() {
+    log_info "Waiting for PostgreSQL..."
+    if ! docker compose -f docker-infra-compose.yml up -d --wait --wait-timeout 300 postgresql; then
+        log_error "PostgreSQL did not become healthy: docker compose -f $INSTALL_DIR/docker-infra-compose.yml logs postgresql"
+        exit 1
+    fi
+
+    # It keeps the password of its first start. The local socket needs none, so ask over the network.
+    if ! docker compose -f docker-infra-compose.yml exec -T postgresql sh -s >/dev/null <<'EOF'
+PGPASSWORD="$POSTGRES_PASSWORD" psql -w -h postgresql -U gecko -d gecko -c "SELECT 1"
+EOF
+    then
+        log_error "PostgreSQL does not accept SERVICE_PASSWORD. If its volume is from an earlier install, use the"
+        log_error "password of that install or change it: docker exec -it postgresql psql -U gecko -d gecko -c '\\password gecko'"
+        exit 1
+    fi
+    log_success "PostgreSQL is healthy"
 }
 
 # ============================================================================
@@ -1492,9 +1607,7 @@ depend() {
 start() {
     ebegin "Starting Gecko Platform"
     cd /opt/gecko
-    docker compose -f docker-infra-compose.yml up -d
-    sleep 30
-    docker compose -f docker-gecko-compose.yml up -d
+    sh config/start-gecko.sh
     eend $?
 }
 
@@ -1525,9 +1638,12 @@ After=docker.service
 Type=oneshot
 RemainAfterExit=yes
 WorkingDirectory=$INSTALL_DIR
-ExecStart=/bin/sh -c 'docker compose -f docker-infra-compose.yml up -d && sleep 30 && docker compose -f docker-gecko-compose.yml up -d'
+ExecStart=/bin/sh config/start-gecko.sh
 ExecStop=/bin/sh -c 'docker compose -f docker-gecko-compose.yml down && docker compose -f docker-infra-compose.yml down'
-TimeoutStartSec=300
+TimeoutStartSec=900
+# The longest stop is 180 s for the applications, then 190 s for the infrastructure (stop_grace_period).
+# With the default of 90 s, systemd would end "down" halfway.
+TimeoutStopSec=450
 
 [Install]
 WantedBy=multi-user.target
@@ -1610,6 +1726,7 @@ post_install() {
     printf "\n"
     printf "${YELLOW}IMPORTANT:${NC} back up DATA_ENCRYPTION_KEY from $INSTALL_DIR/.env, apart from the database backup.\n"
     printf "Without it the secrets stored in the database cannot be read.\n"
+    printf "The database is backed up every day to /var/backups/gecko-postgres on this host. Copy it to another machine too.\n"
     printf "\n"
     printf "${BOLD}Access URLs:${NC}\n"
     printf "  Web UI (HTTPS):    https://$(hostname):443\n"
@@ -1716,6 +1833,8 @@ uninstall_gecko() {
         fi
     fi
 
+    log_info "The PostgreSQL backups are not removed (BACKUP_DIR, by default /var/backups/gecko-postgres)."
+
     # Remove installation directory
     log_warning "$INSTALL_DIR/.env holds DATA_ENCRYPTION_KEY. Without a copy, secrets in volumes you kept cannot be read."
     if [ "$NON_INTERACTIVE" -eq 0 ]; then
@@ -1798,6 +1917,7 @@ main() {
     # Set up logging
     mkdir -p "$INSTALL_DIR/logs" 2>/dev/null || true
     LOG_FILE="$INSTALL_DIR/logs/install-$(date +%Y%m%d-%H%M%S).log"
+    (umask 077 && : > "$LOG_FILE")
 
     # Print banner
     log_info ""
@@ -1817,6 +1937,7 @@ main() {
     # Execute installation phases
     check_prerequisites
     install_dependencies
+    require_no_mongodb_data
     configure_kernel
     setup_directories
     configure_environment

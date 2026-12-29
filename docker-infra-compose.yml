@@ -366,8 +366,17 @@ services:
       - POSTGRES_PASSWORD=${SERVICE_PASSWORD}
     volumes:
       - postgres-data:/var/lib/postgresql/data
-    # About 20 services with a pool of 10 connections each; the default of 100 is not enough.
-    command: postgres -c max_connections=200
+    # 18 containers with a pool of at most 10 connections each, and about 90 more while they all reconnect after a restart.
+    # Measured with a 1 GB limit: 290 connections, 180 of them busy, need about 560 MB.
+    # The other settings stay at PostgreSQL's defaults, shared_buffers (128 MB) too. See INSTALL.md.
+    command: postgres -c max_connections=300
+    # Time to write everything to disk before Docker kills it.
+    stop_grace_period: 1m
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
     healthcheck:
       # Over TCP: the temporary server of the first start listens only on the unix socket.
       test: [ "CMD", "pg_isready", "-h", "127.0.0.1", "-U", "gecko", "-d", "gecko" ]
@@ -383,6 +392,55 @@ services:
         reservations:
           cpus: '0.3'
           memory: '512M'
+
+  # ---------------------------------------------------------------------------
+  # POSTGRESQL BACKUP
+  # ---------------------------------------------------------------------------
+  # Daily pg_dump into BACKUP_DIR on the host. Unhealthy when the last good backup is too old. See INSTALL.md.
+  postgres-backup:
+    # Same image as postgresql: pg_dump must not be older than the server.
+    image: postgres:17.12-alpine3.25
+    container_name: postgres-backup
+    hostname: postgres-backup
+    restart: always
+    networks:
+      - internal_network
+    depends_on:
+      postgresql:
+        condition: service_healthy
+    environment:
+      - PGHOST=postgresql
+      - PGUSER=gecko
+      - PGDATABASE=gecko
+      - PGPASSWORD=${SERVICE_PASSWORD}
+      - PGCONNECT_TIMEOUT=10
+      - BACKUP_TIME=${BACKUP_TIME:-02:30}
+      - BACKUP_KEEP_DAYS=${BACKUP_KEEP_DAYS:-14}
+      - OTLP_LOGS_URL=http://otel-collector:4318/v1/logs
+    volumes:
+      - ./config/postgres/backup.sh:/backup.sh:ro
+      # On the host and outside the install directory, so that neither removing the volumes nor an uninstall deletes it.
+      - ${BACKUP_DIR:-/var/backups/gecko-postgres}:/backups
+    entrypoint: [ "sh", "/backup.sh" ]
+    command: [ "run" ]
+    healthcheck:
+      test: [ "CMD", "sh", "/backup.sh", "check" ]
+      interval: 5m
+      timeout: 10s
+      retries: 1
+    logging:
+      driver: json-file
+      options:
+        max-size: '10m'
+        max-file: '3'
+    deploy:
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: '256M'
+        reservations:
+          cpus: '0.1'
+          memory: '32M'
 
   # ---------------------------------------------------------------------------
   # REDIS
