@@ -808,6 +808,22 @@ install_ansible() {
     return 1
 }
 
+# "docker restart" returns before the daemon answers, and the next steps ask it at once.
+wait_for_docker() {
+    if [ "$DRY_RUN" -eq 1 ]; then
+        return
+    fi
+    _waited=0
+    until docker info >/dev/null 2>&1; do
+        if [ "$_waited" -ge 60 ]; then
+            log_error "Docker does not answer after 60 seconds: check that its service is running, then run this script again"
+            exit 1
+        fi
+        sleep 1
+        _waited=$((_waited + 1))
+    done
+}
+
 install_dependencies() {
     log_header "PHASE 2: INSTALL DEPENDENCIES"
 
@@ -853,6 +869,7 @@ install_dependencies() {
     fi
 
     configure_docker_logging
+    wait_for_docker
 
     # Install Ansible (recommended, not critical)
     if ! check_command ansible; then
